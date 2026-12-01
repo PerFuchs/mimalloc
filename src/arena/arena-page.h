@@ -19,7 +19,7 @@ typedef struct mi_page_guards_s {
   size_t end;     // size of the guard page right after the blocks (or 0)
 } mi_page_guards_t;
 
-void _mi_arenas_page_release(mi_page_t* page);
+bool _mi_arenas_page_transfer(mi_page_t* page, mi_heap_t* source, mi_heap_t* target);
 
 
 /* -----------------------------------------------------------

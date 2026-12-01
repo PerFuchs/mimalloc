@@ -265,6 +265,7 @@ typedef struct mi_decl_align(64) mi_page_s {
   struct mi_page_s*         next;              // next page owned by the theap with the same `block_size`
   struct mi_page_s*         prev;              // previous page owned by the theap with the same `block_size`
   mi_memid_t                memid;             // const: provenance of the page memory
+  size_t                    page_profiler_generation; // zero if no profiler charged this page
 
   #if (MI_ENCODE_FREELIST || MI_PADDING)
   mi_addr_t                 keys[2];           // const: random keys to encode the free lists and padding canary (see `alloc/page.h`)
@@ -449,15 +450,12 @@ typedef struct mi_heap_s {
   #endif
   _Atomic(size_t)       debug_fill_preserve;            // in debug mode, the first N bytes of a block are not filled with MI_DEBUG_UNINIT/FREED
 
-  mi_page_acquire_fun_t* page_acquire_fun;              // called before a page is added to the heap; can veto the allocation
-  mi_page_release_fun_t* page_release_fun;              // called once for each accepted page that leaves the heap
-  void*                 page_fun_arg;                   // user argument for the page callbacks
-
   mi_theap_t*           theaps;                         // list of all thread-local theaps belonging to this heap (using the `hnext`/`hprev` fields)
   mi_lock_t             theaps_lock;                    // protects the theaps list and serializes heap walks with thread-exit abandonment
   bool                  is_deleted;                     // set once the heap is deleted or destroyed: no new theaps can be attached (protected by `theaps_lock`)
 
   _Atomic(mi_profiler_t*) profiler;
+  _Atomic(size_t)       page_releases;                  // release callbacks that can outlive a page's registration
 
   _Atomic(size_t)       abandoned_count[MI_BIN_COUNT];  // total count of abandoned pages in this heap
   _Atomic(size_t)       os_page_count;                  // count of OS allocated pages that belong to this heap

@@ -136,8 +136,7 @@ mi_decl_cold mi_theap_t* _mi_heap_theap_get_or_init(const mi_heap_t* heap)
   return theap;
 }
 
-void _mi_heap_init(mi_heap_t* heap, mi_thread_local_t theap_slot, mi_subproc_t* subproc, mi_arena_id_t exclusive_arena_id, bool use_qsbr,
-                   mi_page_acquire_fun_t* page_acquire_fun, mi_page_release_fun_t* page_release_fun, void* page_fun_arg)
+void _mi_heap_init(mi_heap_t* heap, mi_thread_local_t theap_slot, mi_subproc_t* subproc, mi_arena_id_t exclusive_arena_id, bool use_qsbr)
 {
   mi_assert_internal(_mi_bin_size(_mi_bin(MI_LARGE_MAX_OBJ_SIZE)) == MI_LARGE_MAX_OBJ_SIZE);  // must be a bin size
   // init fields
@@ -147,9 +146,6 @@ void _mi_heap_init(mi_heap_t* heap, mi_thread_local_t theap_slot, mi_subproc_t* 
   heap->exclusive_arena = _mi_arena_from_id(exclusive_arena_id);
   heap->reclaim_on_free = mi_option_get(mi_option_page_reclaim_on_free);
   heap->numa_node = -1; // no initial affinity
-  heap->page_acquire_fun = page_acquire_fun;
-  heap->page_release_fun = page_release_fun;
-  heap->page_fun_arg = page_fun_arg;
   heap->is_deleted = false;
   #if MI_QSBR
   heap->qsbr_enabled = use_qsbr;
@@ -165,6 +161,7 @@ void _mi_heap_init(mi_heap_t* heap, mi_thread_local_t theap_slot, mi_subproc_t* 
   MI_UNUSED(use_qsbr);
   #endif
   mi_atomic_store_ptr_relaxed(mi_profiler_t, &heap->profiler, NULL);  // set when the heap is linked into the subprocess
+  mi_atomic_store_relaxed(&heap->page_releases, 0);
   mi_stats_header_init(&heap->stats);
   mi_lock_init(&heap->theaps_lock);
   mi_lock_init(&heap->os_abandoned_pages_lock);
@@ -186,8 +183,7 @@ void _mi_heap_init(mi_heap_t* heap, mi_thread_local_t theap_slot, mi_subproc_t* 
   mi_assert_internal(mi_is_heap_main(heap) ? heap->theap == mi_thread_local_key_fast : heap->theap != 0);
 }
 
-static mi_heap_t* mi_heap_new_for_subproc_ex(mi_subproc_t* subproc, mi_arena_id_t exclusive_arena_id, bool is_main_heap, bool use_qsbr,
-                                             mi_page_acquire_fun_t* page_acquire_fun, mi_page_release_fun_t* page_release_fun, void* page_fun_arg) {
+mi_heap_t* _mi_heap_new_for_subproc(mi_subproc_t* subproc, mi_arena_id_t exclusive_arena_id, bool is_main_heap, bool use_qsbr) {
   mi_assert_internal(is_main_heap ? (subproc->heap_main == NULL && !_mi_subproc_is_main(subproc)) : subproc->heap_main != NULL);
   mi_heap_t* heap;
   if (is_main_heap) {
@@ -215,12 +211,8 @@ static mi_heap_t* mi_heap_new_for_subproc_ex(mi_subproc_t* subproc, mi_arena_id_
     mi_assert_internal(subproc->heap_main == NULL);
     subproc->heap_main = heap;
   }
-  _mi_heap_init(heap, theap_slot, subproc, exclusive_arena_id, use_qsbr, page_acquire_fun, page_release_fun, page_fun_arg);
+  _mi_heap_init(heap, theap_slot, subproc, exclusive_arena_id, use_qsbr);
   return heap;
-}
-
-mi_heap_t* _mi_heap_new_for_subproc(mi_subproc_t* subproc, mi_arena_id_t exclusive_arena_id, bool is_main_heap, bool use_qsbr) {
-  return mi_heap_new_for_subproc_ex(subproc, exclusive_arena_id, is_main_heap, use_qsbr, NULL, NULL, NULL);
 }
 
 mi_heap_t* mi_heap_new_in_arena(mi_arena_id_t exclusive_arena_id) {
@@ -232,11 +224,6 @@ mi_heap_t* mi_heap_new_in_arena(mi_arena_id_t exclusive_arena_id) {
 
 mi_heap_t* mi_heap_new(void) {
   return mi_heap_new_in_arena(0);
-}
-
-mi_heap_t* mi_heap_new_with_page_callbacks(mi_page_acquire_fun_t* acquire, mi_page_release_fun_t* release, void* arg) {
-  mi_thread_init();
-  return mi_heap_new_for_subproc_ex(_mi_subproc(), 0, false, false, acquire, release, arg);
 }
 
 mi_heap_t* mi_heap_new_qsbr(void) {
@@ -410,8 +397,13 @@ void mi_heap_delete(mi_heap_t* heap) {
   mi_heap_check_released(heap);
   #endif
   mi_heap_free_theaps(heap);
-  _mi_heap_move_pages(heap, heap_main);
+  const bool accepted = _mi_heap_move_pages(heap, heap_main);
   mi_heap_free(heap,true /* acquire subproc->heaps_lock */);
+  if mi_unlikely(!accepted) {
+    _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
+    errno = ENOTSUP;
+    mi_assert(accepted);
+  }
 }
 
 void _mi_heap_force_destroy(mi_heap_t* heap, bool acquire_heaps_lock) {

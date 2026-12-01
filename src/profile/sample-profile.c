@@ -261,7 +261,7 @@ size_t _mi_theap_set_profile_sample_rate(mi_theap_t* theap, size_t sample_rate) 
   return old_sample_rate;
 }
 
-static const mi_profiler_t mi_nosample_profiler = { NULL, 0, MI_SAMPLE_RATE_MAX, NULL, NULL, NULL, NULL };
+static const mi_profiler_t mi_nosample_profiler = { NULL, 0, MI_SAMPLE_RATE_MAX, NULL, NULL, NULL, NULL, NULL };
 
 static bool mi_heap_set_profiler(mi_heap_t* heap, mi_profiler_t* profiler) {
   if (!mi_heap_handle_is_valid(heap)) return false;
@@ -282,7 +282,6 @@ static void mi_profiler_new_generation(mi_profiler_t* profiler) {
 // The new generation must be set before the profiler is published, as otherwise a concurrent free
 // could call `on_free` for a block sampled during a previous attachment (with the same generation).
 static bool mi_profiler_attach(_Atomic(mi_profiler_t*)* slot, mi_profiler_t* profiler) {
-  mi_profiler_stop(profiler);
   mi_profiler_t* expected = NULL;
   if (profiler==NULL) {
     expected = mi_atomic_load_ptr_acquire(mi_profiler_t,slot);
@@ -309,13 +308,24 @@ mi_decl_export void mi_heap_profile_disable(mi_heap_t* heap) {
 mi_decl_export bool mi_subproc_profile(mi_subproc_id_t subproc_id, mi_profiler_t* profiler) {
   mi_subproc_t* subproc = _mi_subproc_from_id(subproc_id);
   if (subproc==NULL) return false;
-  if (!mi_profiler_attach(&subproc->profiler, profiler)) { return false; }
+  bool attached = false;
   mi_lock(&subproc->heaps_lock) {
-    for (mi_heap_t* heap = subproc->heaps; heap!=NULL; heap = heap->next) {
-      mi_heap_set_profiler(heap,profiler);
+    mi_profiler_t* const previous = mi_atomic_load_ptr_acquire(mi_profiler_t, &subproc->profiler);
+    attached = mi_profiler_attach(&subproc->profiler, profiler);
+    if (attached) {
+      for (mi_heap_t* heap = subproc->heaps; heap!=NULL; heap=heap->next) {
+        if (profiler != NULL) {
+          mi_heap_set_profiler(heap, profiler);
+        }
+        else if (previous != NULL) {
+          // A heap can have its own profiler even while its subprocess is profiled.
+          mi_profiler_t* expected = previous;
+          mi_atomic_cas_ptr_strong_release(mi_profiler_t, &heap->profiler, &expected, NULL);
+        }
+      }
     }
   }
-  return true;
+  return attached;
 }
 
 mi_decl_export bool mi_profile( mi_profiler_t* profiler) {
@@ -323,7 +333,7 @@ mi_decl_export bool mi_profile( mi_profiler_t* profiler) {
 }
 
 bool mi_profiler_start(mi_profiler_t* profiler ) {
-  if (profiler==NULL) return false;
+  if (profiler==NULL || profiler->on_alloc==NULL) return false;
   const bool was_running = ((mi_atomic_or_acq_rel(mi_profiler_pstate(profiler), (size_t)1) & 1) != 0);
   if (was_running) return true;
   // for the main heap, if this is the profiler, start the theap more aggressively

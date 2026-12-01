@@ -180,7 +180,7 @@ static mi_decl_noinline mi_page_t* mi_page_queue_find_free_ex(mi_theap_t* theap,
     if (first_try && !theap->allow_page_abandon && pq->last != NULL && mi_page_immediate_available(pq->last)) {
       // a full page was revived by cross-thread frees and appended to this queue: reuse it before taking a fresh page
       page = mi_page_queue_find_free_ex(theap, pq, false, rejected);
-      if (page != NULL) return page;
+      if (page != NULL || *rejected) return page;
     }
     page = _mi_page_fresh(theap, pq, rejected);
     mi_assert_internal(page == NULL || mi_page_immediate_available(page));
@@ -375,7 +375,7 @@ static mi_theap_t* mi_malloc_generic_admin(mi_theap_t* theap)
     if (!theap->profile_never) {
       mi_heap_t* const heap = mi_theap_heap(theap);
       mi_profiler_t* prof = mi_atomic_load_ptr_acquire(mi_profiler_t, &heap->profiler);
-      const bool prof_enabled = (prof!=NULL && mi_profiler_is_enabled(prof));
+      const bool prof_enabled = (prof!=NULL && prof->on_alloc!=NULL && mi_profiler_is_enabled(prof));
       if (prof_enabled && theap->profile_sample_rate==0) {
         _mi_theap_set_profile_sample_rate(theap,mi_max(1,prof->initial_sample_rate)); // start profiling
       }

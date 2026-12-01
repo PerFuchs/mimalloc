@@ -190,10 +190,11 @@ typedef struct mi_heap_move_info_s {
   mi_heap_t*  heap_target;   // NULL to destroy the pages
   mi_theap_t* theap_target;
   bool        retry;         // set if a page could not be claimed (as it is owned by a concurrent free)
+  bool        rejected;      // the destination profiler rejected at least one transferred page
 } mi_heap_move_info_t;
 
 // Free, destroy, or move an owned abandoned page to the target heap
-static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) {
+static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
   mi_heap_t* const heap  = info->heap;
   mi_heap_t* heap_target = info->heap_target;
   mi_assert_internal(mi_page_is_owned(page));
@@ -220,7 +221,6 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
     _mi_arenas_page_free_direct(page, NULL);
   }
   else {
-    _mi_arenas_page_release(page);
     // move the page to `heap_target` as an abandoned page
     // first remove it from the current heap
     const size_t sbin = _mi_page_stats_bin(page);
@@ -244,8 +244,9 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
     mi_theap_t* theap_target = info->theap_target;
 
     // and then add it to the new target heap
+    mi_arena_pages_t* arena_pages_target = NULL;
     if (arena != NULL) {
-      mi_arena_pages_t* arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
+      arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
       if mi_unlikely(arena_pages_target==NULL) {
         // if we cannot allocate this, we move it to the main heap instead (which does not require allocation)
         heap_target = _mi_arena_heap_main(arena);
@@ -253,6 +254,9 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
         arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
         mi_assert_internal(arena_pages_target!=NULL);
       }
+    }
+    if (!_mi_arenas_page_transfer(page, heap, heap_target)) { info->rejected = true; }
+    if (arena_pages_target != NULL) {
       mi_assert_internal(mi_bitmap_is_clear(arena_pages_target->pages, slice_index));
       mi_bitmap_set(arena_pages_target->pages, slice_index);
     }
@@ -320,12 +324,12 @@ static bool mi_heap_has_pages(mi_heap_t* heap) {
 }
 #endif
 
-static void mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
+static bool mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
   mi_assert_internal(heap->is_deleted && heap->theaps == NULL);
   #if MI_QSBR
   mi_assert_internal(mi_atomic_load_ptr_relaxed(mi_page_t, &heap->qsbr_delayed) == NULL);  // delayed pages are owned and cannot be claimed
   #endif
-  mi_heap_move_info_t info = { heap, heap_target, (heap_target != NULL ? _mi_heap_theap(heap_target) : NULL), false };
+  mi_heap_move_info_t info = { heap, heap_target, (heap_target != NULL ? _mi_heap_theap(heap_target) : NULL), false, false };
   do {
     info.retry = false;
     mi_forall_arenas(heap, NULL, 0, &mi_heap_move_arena_pages, &info, NULL);
@@ -334,6 +338,7 @@ static void mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
       mi_heap_move_page(&info, page);
     }
     if (mi_atomic_load_acquire(&heap->os_page_count) > 0) { info.retry = true; }  // a concurrent free of an unlinked OS page may still access the heap
+    if (mi_atomic_load_acquire(&heap->page_releases) > 0) { info.retry = true; }
     if (info.retry) { _mi_prim_thread_yield(); }  // some pages are still owned by concurrent frees
   } while (info.retry);
   #if MI_DEBUG>1
@@ -342,12 +347,13 @@ static void mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
     mi_assert_internal(mi_atomic_load_relaxed(&heap->abandoned_count[i])==0);
   }
   #endif
+  return !info.rejected;
 }
 
-void _mi_heap_move_pages(mi_heap_t* heap_from, mi_heap_t* heap_to) {
-  if (mi_is_heap_main(heap_from)) return;
+bool _mi_heap_move_pages(mi_heap_t* heap_from, mi_heap_t* heap_to) {
+  if (mi_is_heap_main(heap_from)) return true;
   if (heap_to==NULL) { heap_to = heap_from->subproc->heap_main; }
-  mi_heap_move_pages(heap_from, heap_to);
+  return mi_heap_move_pages(heap_from, heap_to);
 }
 
 void _mi_heap_destroy_pages(mi_heap_t* heap_from) {

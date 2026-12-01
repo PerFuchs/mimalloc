@@ -36,6 +36,7 @@ we therefore test the API over various inputs. Please add more tests :-)
 #endif
 
 #include "mimalloc.h"
+#include "mimalloc-profile.h"
 #include "mimalloc-stats.h"
 // #include "mimalloc/internal.h"
 #include "mimalloc/types.h" // for MI_DEBUG and MI_PAGE_MAX_OVERALLOC_ALIGN
@@ -66,12 +67,14 @@ static bool test_heap_destroy_stale_theap(void);
 static bool test_thread_done_no_reinit(void);
 static bool test_collect_fresh_thread(void);
 static bool test_thread_heap_release(void);
-static bool test_heap_delete_concurrent_free(void);
+static bool test_heap_delete_concurrent_free(bool profiled);
 static bool test_veto(size_t size, size_t alignment, bool zero);
 static bool test_veto_os(void);
 static bool test_disallow_arena_alloc(bool transfer);
 static bool test_release_before_destroy(void);
 static bool test_delete_transfers_charge(void);
+static bool test_transfer_to_profiled_heap(bool accept);
+static bool test_subproc_detach_keeps_page_profiler(void);
 static bool test_page_reclaim(void);
 #ifdef __cplusplus
 static bool test_new_first(void);
@@ -989,8 +992,9 @@ int main(void) {
     result = test_thread_heap_release();
   }
   CHECK_THREADS_BODY("heap-delete-concurrent-free") { // delete a heap while other threads free its blocks
-    result = test_heap_delete_concurrent_free();
+    result = test_heap_delete_concurrent_free(false);
   }
+  CHECK_THREADS("heap-delete-concurrent-free-profiled", test_heap_delete_concurrent_free(true));
 
   // ---------------------------------------------------
   // Page callbacks
@@ -1008,6 +1012,11 @@ int main(void) {
   CHECK("page-callback-disallow-arena-alloc-delete", test_disallow_arena_alloc(true));
   CHECK("page-callback-release-before-destroy", test_release_before_destroy());
   CHECK("page-callback-delete-transfers-charge", test_delete_transfers_charge());
+  CHECK("page-callback-transfer-to-profiled-heap", test_transfer_to_profiled_heap(true));
+  #if !MI_DEBUG
+  CHECK("page-callback-transfer-veto", test_transfer_to_profiled_heap(false));
+  #endif
+  CHECK("page-callback-subproc-detach", test_subproc_detach_keeps_page_profiler());
   CHECK("page-callback-reclaim", test_page_reclaim());
 
   //CHECK("theap_destroy", test_theap1());
@@ -1538,12 +1547,30 @@ static void delete_free_worker(size_t id) {
   }
 }
 
-static bool test_heap_delete_concurrent_free(void) {
+static _Atomic(size_t) delete_free_page_bytes;
+
+static bool mi_cdecl delete_free_profile_page(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t bytes, size_t block_size) {
+  MI_UNUSED(profiler); MI_UNUSED(heap); MI_UNUSED(block_size);
+  if (alloc) { mi_atomic_add_relaxed(&delete_free_page_bytes, bytes); }
+  else       { mi_atomic_sub_relaxed(&delete_free_page_bytes, bytes); }
+  return true;
+}
+
+static bool test_heap_delete_concurrent_free(bool profiled) {
+  static mi_profiler_t profiler = { NULL, 0, 0, NULL, NULL, NULL, NULL, &delete_free_profile_page };
+  bool result = true;
   const long disallow_arena_alloc = mi_option_get(mi_option_disallow_arena_alloc);
   for (int iter = 0; iter < MI_TEST_ITERS(20); iter++) {
     mi_option_set(mi_option_disallow_arena_alloc, iter % 2);  // odd iterations use OS allocated pages
     delete_free_heap = mi_heap_new();
     if (delete_free_heap == NULL) return false;
+    if (profiled) {
+      mi_atomic_store_relaxed(&delete_free_page_bytes, 0);
+      if (!mi_heap_profile(delete_free_heap, &profiler)) {
+        mi_heap_destroy(delete_free_heap);
+        return false;
+      }
+    }
     test_thread_t threads[DELETE_FREE_THREADS];
     test_worker_t workers[DELETE_FREE_THREADS];
     for (size_t i = 0; i < DELETE_FREE_THREADS; i++) {
@@ -1556,16 +1583,19 @@ static bool test_heap_delete_concurrent_free(void) {
       if (!test_thread_start(&threads[i], &workers[i])) return false;
     }
     mi_heap_delete(delete_free_heap);
+    // All release callbacks must have returned by deletion, including those on freeing threads.
+    if (profiled) { result &= (mi_atomic_load_relaxed(&delete_free_page_bytes) == 0); }
     for (size_t i = 0; i < DELETE_FREE_THREADS; i++) { test_thread_join(threads[i]); }
   }
   mi_option_set(mi_option_disallow_arena_alloc, disallow_arena_alloc);
-  return true;
+  return result;
 }
 
 // ---------------------------------------------------------------------------
 // Callback helpers
 // ---------------------------------------------------------------------------
 typedef struct callback_state_s {
+  mi_profiler_t profiler;
   uintptr_t accept;
   uintptr_t acquire_calls;
   uintptr_t release_calls;
@@ -1574,24 +1604,23 @@ typedef struct callback_state_s {
   uintptr_t callback_errors;
 } callback_state_t;
 
-#define CALLBACK_STATE_INIT { 0, 0, 0, 0, 0, 0 }
+#define CALLBACK_STATE_INIT { { NULL, 0, 0, NULL, NULL, NULL, NULL, NULL }, 0, 0, 0, 0, 0, 0 }
 
-static bool acquire_page(size_t bytes, void* arg) {
-  callback_state_t* state = (callback_state_t*)arg;
+static bool mi_cdecl profile_page(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t bytes, size_t block_size) {
+  MI_UNUSED(heap); MI_UNUSED(block_size);
+  callback_state_t* state = (callback_state_t*)profiler;
   assert(bytes > 0);
-  state->acquire_calls++;
-  if (!state->accept) return false;
-  state->acquired_bytes += bytes;
+  if (alloc) {
+    state->acquire_calls++;
+    if (!state->accept) return false;
+    state->acquired_bytes += bytes;
+  }
+  else {
+    state->released_bytes += bytes;
+    if (state->released_bytes > state->acquired_bytes) state->callback_errors++;
+    state->release_calls++;
+  }
   return true;
-}
-
-static void release_page(size_t bytes, void* arg) {
-  callback_state_t* state = (callback_state_t*)arg;
-  assert(bytes > 0);
-  const uintptr_t before = state->released_bytes;
-  state->released_bytes += bytes;
-  if (before + bytes > state->acquired_bytes) state->callback_errors++;
-  state->release_calls++;
 }
 
 static bool check_state(callback_state_t* state, uintptr_t expected_acquire_calls, uintptr_t expected_release_calls) {
@@ -1618,7 +1647,14 @@ static bool accounting_is_balanced(callback_state_t* state) {
 }
 
 static mi_heap_t* new_heap(callback_state_t* state) {
-  return mi_heap_new_with_page_callbacks(acquire_page, release_page, state);
+  mi_heap_t* const heap = mi_heap_new();
+  if (heap == NULL) return NULL;
+  state->profiler.on_page = &profile_page;
+  if (!mi_heap_profile(heap, &state->profiler)) {
+    mi_heap_destroy(heap);
+    return NULL;
+  }
+  return heap;
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,6 +1768,51 @@ static bool test_delete_transfers_charge(void) {
   mi_collect(true);
   result &= check_state(&state, 1, 1);
   return (result && state.released_bytes == released && accounting_is_balanced(&state));
+}
+
+// A transferred page is charged to its destination. In release builds a transfer veto
+// reports an error, preserves the allocation, and leaves no charge for the later free.
+static bool test_transfer_to_profiled_heap(bool accept) {
+  callback_state_t source = CALLBACK_STATE_INIT;
+  callback_state_t target = CALLBACK_STATE_INIT;
+  source.accept = true;
+  target.accept = accept;
+  target.profiler.on_page = &profile_page;
+  mi_heap_t* const heap = new_heap(&source);
+  if (heap == NULL) return false;
+  unsigned char* const ptr = (unsigned char*)mi_heap_malloc(heap, 8 * 1024 * 1024);
+  if (ptr == NULL || !mi_heap_profile(mi_heap_main(), &target.profiler)) {
+    mi_heap_destroy(heap);
+    return false;
+  }
+  *ptr = 42;
+  errno = 0;
+  mi_heap_delete(heap);
+  const int transfer_error = errno;
+  const bool moved = (mi_heap_contains(mi_heap_main(), ptr) && *ptr == 42);
+  mi_free(ptr);
+  mi_heap_collect(mi_heap_main(), true);
+  const bool detached = mi_heap_profile(mi_heap_main(), NULL);
+  return (moved && detached && (accept || transfer_error == ENOTSUP) &&
+          source.release_calls == 1 && accounting_is_balanced(&source) &&
+          check_state(&target, 1, (accept ? 1 : 0)) &&
+          (!accept || target.acquired_bytes == source.released_bytes) && accounting_is_balanced(&target));
+}
+
+static bool test_subproc_detach_keeps_page_profiler(void) {
+  callback_state_t state = CALLBACK_STATE_INIT;
+  mi_profiler_t subproc_profiler = { NULL, 0, 0, NULL, NULL, NULL, NULL, NULL };
+  state.accept = true;
+  mi_heap_t* const heap = new_heap(&state);
+  if (heap == NULL) return false;
+  const bool attached = mi_profile(&subproc_profiler);
+  const bool detached = (attached && mi_profile(NULL));
+  const bool started = mi_profiler_start(&state.profiler);
+  const bool stopped = mi_profiler_stop(&state.profiler);
+  void* const ptr = mi_heap_malloc(heap, 37);
+  mi_heap_destroy(heap);
+  return (attached && detached && !started && !stopped && ptr != NULL &&
+          check_state(&state, 1, 1) && accounting_is_balanced(&state));
 }
 
 // ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@ static const mi_page_t mi_page_empty = {
   NULL,                   // heap
   NULL, NULL,             // next, prev
   MI_MEMID_STATIC,        // memid
+  0,                      // page_profiler_generation
   #if (MI_PADDING || MI_ENCODE_FREELIST)
   { 0, 0 },               // keys
   #endif
@@ -385,7 +386,7 @@ static void mi_heap_main_init_once(void) {
   mi_heap_t* const heap_main = mi_process_metadata_field(mi_heap_t, heap_main);
   heap_main->memid = memid_static;
   mi_atomic_store_ptr_release(mi_heap_t,&subproc_main->heap_main,heap_main);
-  _mi_heap_init(heap_main,mi_thread_local_key_fast,subproc_main,0,false,NULL,NULL,NULL);
+  _mi_heap_init(heap_main,mi_thread_local_key_fast,subproc_main,0,false);
 
   // detached theap for allocating meta-data (we can allocate on this without having an initialized thread)
   mi_theap_t* const theap_meta = mi_process_metadata_field(mi_theap_t, theap_meta);
