@@ -368,7 +368,9 @@ static uint8_t* mi_arenas_page_alloc_fresh_area(mi_theap_t* theap, size_t slice_
 }
 
 
-// Allocate a fresh page and call heap callbacks
+/* -----------------------------------------------------------
+  Allocate and initialize a fresh page (`mi_arenas_page_alloc_fresh`)
+----------------------------------------------------------- */
 
 // Commit the start of the page up to and including the first block if the slices are not yet committed.
 // Sets `*commit_size` to the committed size (or 0 if the slices were already committed).
@@ -759,7 +761,7 @@ static mi_profiler_t* mi_arenas_page_profiler(const mi_heap_t* heap) {
   return (profiler != NULL && profiler->on_page != NULL ? profiler : NULL);
 }
 
-static void mi_arenas_page_discard(mi_page_t* page, mi_theap_t* current_theapx);
+static void mi_arenas_page_free_direct_ex(mi_page_t* page, mi_theap_t* current_theapx, bool notify_profiler);
 
 // Charge the requested slices before allocation. If an OS mapping is larger, charge the extra
 // bytes after allocation. If the extra charge is rejected, free the page before rolling back.
@@ -787,7 +789,7 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
   if (full_size > charge && !profiler->on_page(profiler, heap, true, full_size - charge, block_size)) {
     *rejected = true;
     mi_page_set_theap(page, NULL);
-    mi_arenas_page_discard(page, theap);
+    mi_arenas_page_free_direct_ex(page, theap, false);
     profiler->on_page(profiler, heap, false, charge, block_size);
     return NULL;
   }
@@ -801,14 +803,15 @@ void _mi_arenas_page_notify_transfer(mi_page_t* page, mi_heap_t* source) {
   mi_profiler_t* const to = mi_arenas_page_profiler(target);
   if (from == NULL && to == NULL) return;
   const size_t size = mi_page_full_size(page);
-  if (from != NULL) {
-    from->on_page(from, source, false, size, page->block_size);
-  }
+  // Charge the destination first so the page stays accounted for during the transfer.
   const bool accepted = (to == NULL || to->on_page(to, target, true, size, page->block_size));
   if mi_unlikely(!accepted) {
     _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
     errno = ENOTSUP;
     mi_assert(accepted);
+  }
+  if (from != NULL) {
+    from->on_page(from, source, false, size, page->block_size);
   }
 }
 
@@ -895,8 +898,8 @@ void _mi_arenas_page_free_prim(mi_page_t* page) {
   _mi_arenas_free(subproc, slice_start, full_size, memid);
 }
 
-// Free a page and update its statistics without calling the `release` callback.
-static void mi_arenas_page_discard(mi_page_t* page, mi_theap_t* current_theapx) {
+// Physically release an empty page whose QSBR state has already been cleared.
+static void mi_arenas_page_free_direct_ex(mi_page_t* page, mi_theap_t* current_theapx, bool notify_profiler) {
   mi_assert_internal(_mi_page_qsbr_is_clear(page));
   mi_assert_internal(mi_is_aligned(mi_page_slice_start(page), MI_PAGE_ALIGN));
   mi_assert_internal(mi_ptr_page(mi_page_start(page))==page);
@@ -907,26 +910,20 @@ static void mi_arenas_page_discard(mi_page_t* page, mi_theap_t* current_theapx) 
   mi_assert_internal(mi_theap_matches_thread(current_theapx));
 
   mi_heap_t* const heap = mi_page_heap(page);
+  mi_profiler_t* const profiler = (notify_profiler ? mi_arenas_page_profiler(heap) : NULL);
+  const size_t size = (profiler != NULL ? mi_page_full_size(page) : 0);
+  const size_t block_size = (profiler != NULL ? page->block_size : 0);
+
   mi_theapx_stat_decrease(heap, current_theapx, page_bins[_mi_page_stats_bin(page)], 1);
   mi_theapx_stat_decrease(heap, current_theapx, pages, 1);
-  _mi_page_free_collect(page,false);
-  _mi_page_update_stats(page);
+  _mi_page_free_collect(page,false);  // update used count for cross-thread free's
+  _mi_page_update_stats(page);        // and update the stats
   _mi_arenas_page_free_prim(page);
+  if (profiler != NULL) { profiler->on_page(profiler, heap, false, size, block_size); }
 }
 
-// Physically release an empty page whose QSBR state has already been cleared.
 void _mi_arenas_page_free_direct(mi_page_t* page, mi_theap_t* current_theapx) {
-  mi_heap_t* const heap = mi_page_heap(page);
-  mi_profiler_t* const profiler = mi_arenas_page_profiler(heap);
-  if (profiler == NULL) {
-    mi_arenas_page_discard(page, current_theapx);
-    return;
-  }
-
-  const size_t size = mi_page_full_size(page);
-  const size_t block_size = page->block_size;
-  mi_arenas_page_discard(page, current_theapx);
-  profiler->on_page(profiler, heap, false, size, block_size);
+  mi_arenas_page_free_direct_ex(page, current_theapx, true);
 }
 
 // Free an empty page that was removed from the abandoned registries, or retain it if it is delayed by QSBR:

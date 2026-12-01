@@ -40,13 +40,9 @@ typedef void   (mi_cdecl mi_profiler_on_free_fun)(mi_profiler_t* profiler, mi_pr
 // Profiling callback invoked on mi_profiler_snapshot()
 typedef void   (mi_cdecl mi_profiler_on_snapshot_fun)(mi_profiler_t* profiler);
 
-// Exact page accounting, independent of object sampling. With alloc=true, accept and record
-// the charge or return false without recording it. The initial charge precedes allocation.
-// If the OS mapping is larger, an additional call charges the extra bytes. A failed allocation
-// rolls back any accepted charge. With alloc=false, credit the bytes back. Mimalloc ignores the
-// return value. Cached and abandoned pages stay charged. Callbacks can run concurrently on any
-// thread, including during thread and process exit. They must not throw or modify the observed
-// heap or its profiler attachment, including re-entering through other allocator operations.
+// Called when a page is acquired for or released from a heap. Returning `false` on a fresh acquisition denies the page.
+// Vetoing a move to another heap is unsupported. It sets `errno` to `ENOTSUP` and asserts in debug builds.
+// May be called concurrently from any thread.
 typedef bool (mi_cdecl mi_profiler_on_page_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t page_size, size_t block_size);
 
 // A profiler
@@ -71,16 +67,8 @@ extern "C" {
 // attach a profiler to a particular heap only (this stops the profiler; use `mi_profiler_start` to start sampling).
 // `on_free` is only called for allocations sampled by the profiler after it was (last) attached;
 // this makes it safe to switch profilers, or to re-attach a profiler after re-initializing its state.
-// Page events start at attachment. Attach before the first allocation and keep the profiler
-// attached until heap destruction to balance acquire and release events. A profiler attached
-// later can receive releases for pages it did not acquire. Serialize attaching or detaching
-// a page profiler with use of the affected heaps. Use one attachment scope per profiler instance.
 // Finish concurrent frees before deleting a heap with a page profiler, as deletion can return
 // while a release callback on another thread is still running.
-// After moving a page, mimalloc reports a release to the source and an acquire to the destination.
-// The destination must accept the transfer. If it returns false, mimalloc immediately reports
-// ENOTSUP to the error handler, sets errno, and asserts in debug builds. Without assertions the
-// page stays moved.
 mi_decl_export bool mi_heap_profile(mi_heap_t* heap, mi_profiler_t* profiler);
 
 // disable profiling for a particular heap; useful for a heap that the profiler uses itself for metadata.
@@ -92,7 +80,7 @@ mi_decl_export bool mi_subproc_profile(mi_subproc_id_t subproc_id, mi_profiler_t
 // attach a profiler to any heaps in the main sub-process (use NULL to detach)
 mi_decl_export bool mi_profile(mi_profiler_t* profiler);
 
-// start sampling if on_alloc is set; returns whether sampling was already running
+// start sampling; returns whether the profiler was already running (not a success flag)
 mi_decl_export bool mi_profiler_start(mi_profiler_t* profiler);
 
 // end sampling; returns whether the profiler was running (but `on_free` is still called for sampled allocations until the profiler is detached).

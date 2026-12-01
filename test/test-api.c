@@ -1749,16 +1749,19 @@ static bool test_delete_transfers_charge(void) {
 
 typedef struct transfer_target_s {
   callback_state_t state;
+  const callback_state_t* source;
   const void* ptr;
   size_t block_size;
-  bool acquired_after_move;
+  bool acquired_in_order;
 } transfer_target_t;
 
 static bool mi_cdecl profile_transfer_target(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t bytes, size_t block_size) {
   transfer_target_t* const target = (transfer_target_t*)profiler;
   // The main heap can also release pages that predate this profiler.
   if (block_size != target->block_size) return true;
-  if (alloc) { target->acquired_after_move = (mi_heap_of(target->ptr) == heap); }
+  if (alloc) {
+    target->acquired_in_order = (mi_heap_of(target->ptr) == heap && target->source->release_calls == 0);
+  }
   return profile_page(profiler, heap, alloc, bytes, block_size);
 }
 
@@ -1778,7 +1781,7 @@ static bool test_transfer_to_profiled_heap(bool accept) {
     mi_heap_destroy(heap);
     return false;
   }
-  transfer_target_t target = { CALLBACK_STATE_INIT, ptr, mi_allocated_size(ptr), false };
+  transfer_target_t target = { CALLBACK_STATE_INIT, &source, ptr, mi_allocated_size(ptr), false };
   target.state.accept = accept;
   target.state.profiler.on_page = &profile_transfer_target;
   if (!mi_heap_profile(mi_heap_main(), &target.state.profiler)) {
@@ -1795,7 +1798,7 @@ static bool test_transfer_to_profiled_heap(bool accept) {
   const bool detached = mi_heap_profile(mi_heap_main(), NULL);
   const bool target_result = (accept ? accounting_is_balanced(&target.state) :
                               (transfer_error == ENOTSUP && target.state.acquired_bytes == 0));
-  return (moved && detached && target.acquired_after_move && target_result &&
+  return (moved && detached && target.acquired_in_order && target_result &&
           source.release_calls == 1 && accounting_is_balanced(&source) &&
           target.state.acquire_calls == 1 && target.state.release_calls == 1 &&
           target.state.released_bytes == source.released_bytes);
