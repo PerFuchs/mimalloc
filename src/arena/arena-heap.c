@@ -190,7 +190,6 @@ typedef struct mi_heap_move_info_s {
   mi_heap_t*  heap_target;   // NULL to destroy the pages
   mi_theap_t* theap_target;
   bool        retry;         // set if a page could not be claimed (as it is owned by a concurrent free)
-  bool        rejected;      // the destination profiler rejected at least one transferred page
 } mi_heap_move_info_t;
 
 // Free, destroy, or move an owned abandoned page to the target heap
@@ -266,7 +265,7 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
     mi_theap_stat_increase(theap_target, page_bins[sbin], 1);
     mi_theap_stat_increase(theap_target, pages, 1);
 
-    if (!_mi_arenas_page_notify_transfer(page, heap)) { info->rejected = true; }
+    _mi_arenas_page_notify_transfer(page, heap);
 
     // and abandon in the new heap
     _mi_arenas_page_abandon(page, theap_target);
@@ -325,12 +324,12 @@ static bool mi_heap_has_pages(mi_heap_t* heap) {
 }
 #endif
 
-static bool mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
+static void mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
   mi_assert_internal(heap->is_deleted && heap->theaps == NULL);
   #if MI_QSBR
   mi_assert_internal(mi_atomic_load_ptr_relaxed(mi_page_t, &heap->qsbr_delayed) == NULL);  // delayed pages are owned and cannot be claimed
   #endif
-  mi_heap_move_info_t info = { heap, heap_target, (heap_target != NULL ? _mi_heap_theap(heap_target) : NULL), false, false };
+  mi_heap_move_info_t info = { heap, heap_target, (heap_target != NULL ? _mi_heap_theap(heap_target) : NULL), false };
   do {
     info.retry = false;
     mi_forall_arenas(heap, NULL, 0, &mi_heap_move_arena_pages, &info, NULL);
@@ -347,13 +346,12 @@ static bool mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
     mi_assert_internal(mi_atomic_load_relaxed(&heap->abandoned_count[i])==0);
   }
   #endif
-  return !info.rejected;
 }
 
-bool _mi_heap_move_pages(mi_heap_t* heap_from, mi_heap_t* heap_to) {
-  if (mi_is_heap_main(heap_from)) return true;
+void _mi_heap_move_pages(mi_heap_t* heap_from, mi_heap_t* heap_to) {
+  if (mi_is_heap_main(heap_from)) return;
   if (heap_to==NULL) { heap_to = heap_from->subproc->heap_main; }
-  return mi_heap_move_pages(heap_from, heap_to);
+  mi_heap_move_pages(heap_from, heap_to);
 }
 
 void _mi_heap_destroy_pages(mi_heap_t* heap_from) {

@@ -78,8 +78,9 @@ extern "C" {
 // Finish concurrent frees before deleting a heap with a page profiler, as deletion can return
 // while a release callback on another thread is still running.
 // After moving a page, mimalloc reports a release to the source and an acquire to the destination.
-// The destination must accept the transfer. Returning false reports ENOTSUP through the error
-// handler and errno, and asserts in debug builds. Without assertions the page stays moved.
+// The destination must accept the transfer. If it returns false, mimalloc immediately reports
+// ENOTSUP to the error handler, sets errno, and asserts in debug builds. Without assertions the
+// page stays moved.
 mi_decl_export bool mi_heap_profile(mi_heap_t* heap, mi_profiler_t* profiler);
 
 // disable profiling for a particular heap; useful for a heap that the profiler uses itself for metadata.

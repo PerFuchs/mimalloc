@@ -1764,6 +1764,10 @@ static bool mi_cdecl profile_transfer_target(mi_profiler_t* profiler, mi_heap_t*
   return profile_page(profiler, heap, alloc, bytes, block_size);
 }
 
+static void mi_cdecl record_transfer_error(int error, void* arg) {
+  *(int*)arg = error;
+}
+
 // A moved page produces an acquire and a later release on the destination heap.
 // A transfer veto reports an error and preserves the allocation in release builds.
 static bool test_transfer_to_profiled_heap(bool accept) {
@@ -1784,9 +1788,10 @@ static bool test_transfer_to_profiled_heap(bool accept) {
     return false;
   }
   *ptr = 42;
-  errno = 0;
+  int transfer_error = 0;
+  if (!accept) { mi_register_error(&record_transfer_error, &transfer_error); }
   mi_heap_delete(heap);
-  const int transfer_error = errno;
+  if (!accept) { mi_register_error(NULL, NULL); }
   const bool moved = (mi_heap_contains(mi_heap_main(), ptr) && *ptr == 42);
   mi_free(ptr);
   const bool detached = mi_heap_profile(mi_heap_main(), NULL);

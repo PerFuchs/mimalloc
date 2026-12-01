@@ -396,13 +396,8 @@ void mi_heap_delete(mi_heap_t* heap) {
   mi_heap_check_released(heap);
   #endif
   mi_heap_free_theaps(heap);
-  const bool accepted = _mi_heap_move_pages(heap, heap_main);
+  _mi_heap_move_pages(heap, heap_main);
   mi_heap_free(heap,true /* acquire subproc->heaps_lock */);
-  if mi_unlikely(!accepted) {
-    _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
-    errno = ENOTSUP;
-    mi_assert(accepted);
-  }
 }
 
 void _mi_heap_force_destroy(mi_heap_t* heap, bool acquire_heaps_lock) {

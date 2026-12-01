@@ -795,16 +795,21 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
 }
 
 // Report a transfer after the page changes heaps, while it is still owned by the mover.
-bool _mi_arenas_page_notify_transfer(mi_page_t* page, mi_heap_t* source) {
+void _mi_arenas_page_notify_transfer(mi_page_t* page, mi_heap_t* source) {
   mi_heap_t* const target = mi_page_heap(page);
   mi_profiler_t* const from = mi_arenas_page_profiler(source);
   mi_profiler_t* const to = mi_arenas_page_profiler(target);
-  if (from == NULL && to == NULL) return true;
+  if (from == NULL && to == NULL) return;
   const size_t size = mi_page_full_size(page);
   if (from != NULL) {
     from->on_page(from, source, false, size, page->block_size);
   }
-  return (to == NULL || to->on_page(to, target, true, size, page->block_size));
+  const bool accepted = (to == NULL || to->on_page(to, target, true, size, page->block_size));
+  if mi_unlikely(!accepted) {
+    _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
+    errno = ENOTSUP;
+    mi_assert(accepted);
+  }
 }
 
 void _mi_arenas_page_free_prim(mi_page_t* page) {
