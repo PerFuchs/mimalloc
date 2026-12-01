@@ -220,6 +220,7 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
     _mi_arenas_page_free_direct(page, NULL);
   }
   else {
+    _mi_arenas_page_release(page);
     // move the page to `heap_target` as an abandoned page
     // first remove it from the current heap
     const size_t sbin = _mi_page_stats_bin(page);

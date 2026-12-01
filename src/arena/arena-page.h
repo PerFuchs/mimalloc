@@ -19,6 +19,8 @@ typedef struct mi_page_guards_s {
   size_t end;     // size of the guard page right after the blocks (or 0)
 } mi_page_guards_t;
 
+void _mi_arenas_page_release(mi_page_t* page);
+
 
 /* -----------------------------------------------------------
   Arena pages and page meta data
