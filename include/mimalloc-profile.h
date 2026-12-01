@@ -75,6 +75,8 @@ extern "C" {
 // attached until heap destruction to balance acquire and release events. A profiler attached
 // later can receive releases for pages it did not acquire. Serialize attaching or detaching
 // a page profiler with use of the affected heaps. Use one attachment scope per profiler instance.
+// Finish concurrent frees before deleting a heap with a page profiler, as deletion can return
+// while a release callback on another thread is still running.
 // After moving a page, mimalloc reports a release to the source and an acquire to the destination.
 // The destination must accept the transfer. Returning false reports ENOTSUP through the error
 // handler and errno, and asserts in debug builds. Without assertions the page stays moved.

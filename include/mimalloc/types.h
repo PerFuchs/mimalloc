@@ -454,7 +454,6 @@ typedef struct mi_heap_s {
   bool                  is_deleted;                     // set once the heap is deleted or destroyed: no new theaps can be attached (protected by `theaps_lock`)
 
   _Atomic(mi_profiler_t*) profiler;
-  _Atomic(size_t)       page_releases;                  // release callbacks that can outlive a page's registration
 
   _Atomic(size_t)       abandoned_count[MI_BIN_COUNT];  // total count of abandoned pages in this heap
   _Atomic(size_t)       os_page_count;                  // count of OS allocated pages that belong to this heap

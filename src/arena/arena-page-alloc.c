@@ -920,12 +920,8 @@ void _mi_arenas_page_free_direct(mi_page_t* page, mi_theap_t* current_theapx) {
 
   const size_t size = mi_page_full_size(page);
   const size_t block_size = page->block_size;
-  // Deletion can see the page as gone once discard unlinks it. Keep the heap and its
-  // profiler state alive until the release callback finishes.
-  mi_atomic_increment_relaxed(&heap->page_releases);
   mi_arenas_page_discard(page, current_theapx);
   profiler->on_page(profiler, heap, false, size, block_size);
-  mi_atomic_decrement_acq_rel(&heap->page_releases);
 }
 
 // Free an empty page that was removed from the abandoned registries, or retain it if it is delayed by QSBR:

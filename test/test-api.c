@@ -67,7 +67,7 @@ static bool test_heap_destroy_stale_theap(void);
 static bool test_thread_done_no_reinit(void);
 static bool test_collect_fresh_thread(void);
 static bool test_thread_heap_release(void);
-static bool test_heap_delete_concurrent_free(bool profiled);
+static bool test_heap_delete_concurrent_free(void);
 static bool test_veto(size_t size, size_t alignment, bool zero);
 static bool test_veto_os(void);
 static bool test_disallow_arena_alloc(bool transfer);
@@ -992,9 +992,8 @@ int main(void) {
     result = test_thread_heap_release();
   }
   CHECK_THREADS_BODY("heap-delete-concurrent-free") { // delete a heap while other threads free its blocks
-    result = test_heap_delete_concurrent_free(false);
+    result = test_heap_delete_concurrent_free();
   }
-  CHECK_THREADS("heap-delete-concurrent-free-profiled", test_heap_delete_concurrent_free(true));
 
   // ---------------------------------------------------
   // Page callbacks
@@ -1547,30 +1546,12 @@ static void delete_free_worker(size_t id) {
   }
 }
 
-static _Atomic(size_t) delete_free_page_bytes;
-
-static bool mi_cdecl delete_free_profile_page(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t bytes, size_t block_size) {
-  MI_UNUSED(profiler); MI_UNUSED(heap); MI_UNUSED(block_size);
-  if (alloc) { mi_atomic_add_relaxed(&delete_free_page_bytes, bytes); }
-  else       { mi_atomic_sub_relaxed(&delete_free_page_bytes, bytes); }
-  return true;
-}
-
-static bool test_heap_delete_concurrent_free(bool profiled) {
-  static mi_profiler_t profiler = { NULL, 0, 0, NULL, NULL, NULL, NULL, &delete_free_profile_page };
-  bool result = true;
+static bool test_heap_delete_concurrent_free(void) {
   const long disallow_arena_alloc = mi_option_get(mi_option_disallow_arena_alloc);
   for (int iter = 0; iter < MI_TEST_ITERS(20); iter++) {
     mi_option_set(mi_option_disallow_arena_alloc, iter % 2);  // odd iterations use OS allocated pages
     delete_free_heap = mi_heap_new();
     if (delete_free_heap == NULL) return false;
-    if (profiled) {
-      mi_atomic_store_relaxed(&delete_free_page_bytes, 0);
-      if (!mi_heap_profile(delete_free_heap, &profiler)) {
-        mi_heap_destroy(delete_free_heap);
-        return false;
-      }
-    }
     test_thread_t threads[DELETE_FREE_THREADS];
     test_worker_t workers[DELETE_FREE_THREADS];
     for (size_t i = 0; i < DELETE_FREE_THREADS; i++) {
@@ -1583,12 +1564,10 @@ static bool test_heap_delete_concurrent_free(bool profiled) {
       if (!test_thread_start(&threads[i], &workers[i])) return false;
     }
     mi_heap_delete(delete_free_heap);
-    // All release callbacks must have returned by deletion, including those on freeing threads.
-    if (profiled) { result &= (mi_atomic_load_relaxed(&delete_free_page_bytes) == 0); }
     for (size_t i = 0; i < DELETE_FREE_THREADS; i++) { test_thread_join(threads[i]); }
   }
   mi_option_set(mi_option_disallow_arena_alloc, disallow_arena_alloc);
-  return result;
+  return true;
 }
 
 // ---------------------------------------------------------------------------

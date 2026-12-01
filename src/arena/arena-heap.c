@@ -339,7 +339,6 @@ static bool mi_heap_move_pages(mi_heap_t* heap, mi_heap_t* heap_target) {
       mi_heap_move_page(&info, page);
     }
     if (mi_atomic_load_acquire(&heap->os_page_count) > 0) { info.retry = true; }  // a concurrent free of an unlinked OS page may still access the heap
-    if (mi_atomic_load_acquire(&heap->page_releases) > 0) { info.retry = true; }
     if (info.retry) { _mi_prim_thread_yield(); }  // some pages are still owned by concurrent frees
   } while (info.retry);
   #if MI_DEBUG>1
