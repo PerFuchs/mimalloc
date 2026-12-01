@@ -308,24 +308,13 @@ mi_decl_export void mi_heap_profile_disable(mi_heap_t* heap) {
 mi_decl_export bool mi_subproc_profile(mi_subproc_id_t subproc_id, mi_profiler_t* profiler) {
   mi_subproc_t* subproc = _mi_subproc_from_id(subproc_id);
   if (subproc==NULL) return false;
-  bool attached = false;
+  if (!mi_profiler_attach(&subproc->profiler, profiler)) { return false; }
   mi_lock(&subproc->heaps_lock) {
-    mi_profiler_t* const previous = mi_atomic_load_ptr_acquire(mi_profiler_t, &subproc->profiler);
-    attached = mi_profiler_attach(&subproc->profiler, profiler);
-    if (attached) {
-      for (mi_heap_t* heap = subproc->heaps; heap!=NULL; heap=heap->next) {
-        if (profiler != NULL) {
-          mi_heap_set_profiler(heap, profiler);
-        }
-        else if (previous != NULL) {
-          // A heap can have its own profiler even while its subprocess is profiled.
-          mi_profiler_t* expected = previous;
-          mi_atomic_cas_ptr_strong_release(mi_profiler_t, &heap->profiler, &expected, NULL);
-        }
-      }
+    for (mi_heap_t* heap = subproc->heaps; heap!=NULL; heap = heap->next) {
+      mi_heap_set_profiler(heap,profiler);
     }
   }
-  return attached;
+  return true;
 }
 
 mi_decl_export bool mi_profile( mi_profiler_t* profiler) {

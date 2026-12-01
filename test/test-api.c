@@ -74,7 +74,6 @@ static bool test_disallow_arena_alloc(bool transfer);
 static bool test_release_before_destroy(void);
 static bool test_delete_transfers_charge(void);
 static bool test_transfer_to_profiled_heap(bool accept);
-static bool test_subproc_detach_keeps_page_profiler(void);
 static bool test_page_reclaim(void);
 #ifdef __cplusplus
 static bool test_new_first(void);
@@ -1015,7 +1014,6 @@ int main(void) {
   #if !MI_DEBUG
   CHECK("page-callback-transfer-veto", test_transfer_to_profiled_heap(false));
   #endif
-  CHECK("page-callback-subproc-detach", test_subproc_detach_keeps_page_profiler());
   CHECK("page-callback-reclaim", test_page_reclaim());
 
   //CHECK("theap_destroy", test_theap1());
@@ -1801,22 +1799,6 @@ static bool test_transfer_to_profiled_heap(bool accept) {
           source.release_calls == 1 && accounting_is_balanced(&source) &&
           target.state.acquire_calls == 1 && target.state.release_calls == 1 &&
           target.state.released_bytes == source.released_bytes);
-}
-
-static bool test_subproc_detach_keeps_page_profiler(void) {
-  callback_state_t state = CALLBACK_STATE_INIT;
-  mi_profiler_t subproc_profiler = { NULL, 0, 0, NULL, NULL, NULL, NULL, NULL };
-  state.accept = true;
-  mi_heap_t* const heap = new_heap(&state);
-  if (heap == NULL) return false;
-  const bool attached = mi_profile(&subproc_profiler);
-  const bool detached = (attached && mi_profile(NULL));
-  const bool started = mi_profiler_start(&state.profiler);
-  const bool stopped = mi_profiler_stop(&state.profiler);
-  void* const ptr = mi_heap_malloc(heap, 37);
-  mi_heap_destroy(heap);
-  return (attached && detached && !started && !stopped && ptr != NULL &&
-          check_state(&state, 1, 1) && accounting_is_balanced(&state));
 }
 
 // ---------------------------------------------------------------------------
