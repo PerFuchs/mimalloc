@@ -74,6 +74,7 @@ static my_profiler_t my_profiler = {
     &on_free,
     NULL,            // on_realloc
     NULL,            // on_snapshot
+    NULL,            // on_page
   },
   0, 0, 0, 0, NULL
 };
@@ -201,7 +202,7 @@ bool test_profiler_free_count_le_alloc_count(void) {
 }
 
 static my_profiler_t my_profiler2 = {
-  { NULL, sizeof(void*), 0, &on_alloc, &on_free, NULL, NULL },
+  { NULL, sizeof(void*), 0, &on_alloc, &on_free, NULL, NULL, NULL },
   0, 0, 0, 0, NULL
 };
 

@@ -221,14 +221,44 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
   }
   else {
     // move the page to `heap_target` as an abandoned page
-    // first remove it from the current heap
     const size_t sbin = _mi_page_stats_bin(page);
     mi_arena_t* arena = NULL;
+    mi_arena_pages_t* arena_pages = NULL;
     size_t slice_index = 0;
     if (page->memid.memkind == MI_MEM_ARENA) {
       size_t slice_count;
-      mi_arena_pages_t* arena_pages = NULL;
       arena = _mi_page_arena_pages(page, &slice_index, &slice_count, &arena_pages);
+    }
+
+    // Resolve the destination before charging it, in case arena setup falls back to the main heap.
+    mi_theap_t* theap_target = info->theap_target;
+    mi_arena_pages_t* arena_pages_target = NULL;
+    if (arena != NULL) {
+      arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
+      if mi_unlikely(arena_pages_target==NULL) {
+        // if we cannot allocate this, we move it to the main heap instead (which does not require allocation)
+        heap_target = _mi_arena_heap_main(arena);
+        theap_target = _mi_heap_theap(heap_target);  // todo: find through theap_target tld?
+        arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
+        mi_assert_internal(arena_pages_target!=NULL);
+      }
+    }
+
+    mi_profiler_t* const from = mi_arenas_page_profiler(heap);
+    mi_profiler_t* const to = mi_arenas_page_profiler(heap_target);
+    const size_t size = (from != NULL || to != NULL ? _mi_page_full_size(page) : 0);
+    // Charge the destination while the source still owns the page.
+    if (to != NULL) {
+      const bool accepted = to->on_page(to, heap_target, true, size, page->block_size);
+      if mi_unlikely(!accepted) {
+        _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
+        errno = ENOTSUP;
+        mi_assert(accepted);
+      }
+    }
+
+    // first remove it from the current heap
+    if (arena != NULL) {
       mi_assert_internal(mi_bitmap_is_set(arena_pages->pages, slice_index));
       mi_bitmap_clear(arena_pages->pages, slice_index);
     }
@@ -240,18 +270,9 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
     }
     mi_heap_stat_decrease(heap, page_bins[sbin], 1);
     mi_heap_stat_decrease(heap, pages, 1);
-    mi_theap_t* theap_target = info->theap_target;
 
     // and then add it to the new target heap
     if (arena != NULL) {
-      mi_arena_pages_t* arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
-      if mi_unlikely(arena_pages_target==NULL) {
-        // if we cannot allocate this, we move it to the main heap instead (which does not require allocation)
-        heap_target = _mi_arena_heap_main(arena);
-        theap_target = _mi_heap_theap(heap_target);  // todo: find through theap_target tld?
-        arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
-        mi_assert_internal(arena_pages_target!=NULL);
-      }
       mi_assert_internal(mi_bitmap_is_clear(arena_pages_target->pages, slice_index));
       mi_bitmap_set(arena_pages_target->pages, slice_index);
     }
@@ -261,6 +282,10 @@ static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) 
     #endif
     mi_theap_stat_increase(theap_target, page_bins[sbin], 1);
     mi_theap_stat_increase(theap_target, pages, 1);
+
+    if (from != NULL) {
+      from->on_page(from, heap, false, size, page->block_size);
+    }
 
     // and abandon in the new heap
     _mi_arenas_page_abandon(page, theap_target);

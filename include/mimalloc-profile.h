@@ -40,6 +40,11 @@ typedef void   (mi_cdecl mi_profiler_on_free_fun)(mi_profiler_t* profiler, mi_pr
 // Profiling callback invoked on mi_profiler_snapshot()
 typedef void   (mi_cdecl mi_profiler_on_snapshot_fun)(mi_profiler_t* profiler);
 
+// Called when a page is acquired for or released from a heap. Returning `false` on a fresh acquisition denies the page.
+// Vetoing a move to another heap is unsupported. It sets `errno` to `ENOTSUP` and asserts in debug builds.
+// May be called concurrently from any thread.
+typedef bool (mi_cdecl mi_profiler_on_page_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t page_size, size_t block_size);
+
 // A profiler
 // All fields are considered immutable such that they can be copied and accessed concurrently. All fields can be NULL/0.
 struct mi_profiler_s {
@@ -50,6 +55,7 @@ struct mi_profiler_s {
   mi_profiler_on_free_fun*      on_free;            // called when an allocation, sampled by this profiler since it was last attached, is freed (may be called concurrently)
   mi_profiler_on_realloc_inplace_fun* on_realloc_inplace;  // (as yet unused) called on in-place reallocation of a previous sampled allocation (may be called concurrently)
   mi_profiler_on_snapshot_fun*  on_snapshot;        // called on mi_profiler_snapshot() (only one thread at a time)
+  mi_profiler_on_page_fun*      on_page;            // active on attachment, including while sampling is stopped
   // ... more user fields allowed
 };
 
@@ -61,6 +67,8 @@ extern "C" {
 // attach a profiler to a particular heap only (this stops the profiler; use `mi_profiler_start` to start sampling).
 // `on_free` is only called for allocations sampled by the profiler after it was (last) attached;
 // this makes it safe to switch profilers, or to re-attach a profiler after re-initializing its state.
+// Finish concurrent frees before deleting a heap with a page profiler, as deletion can return
+// while a release callback on another thread is still running.
 mi_decl_export bool mi_heap_profile(mi_heap_t* heap, mi_profiler_t* profiler);
 
 // disable profiling for a particular heap; useful for a heap that the profiler uses itself for metadata.

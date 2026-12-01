@@ -19,6 +19,10 @@ typedef struct mi_page_guards_s {
   size_t end;     // size of the guard page right after the blocks (or 0)
 } mi_page_guards_t;
 
+static inline mi_profiler_t* mi_arenas_page_profiler(const mi_heap_t* heap) {
+  mi_profiler_t* const profiler = mi_atomic_load_ptr_acquire(mi_profiler_t, &heap->profiler);
+  return (profiler != NULL && profiler->on_page != NULL ? profiler : NULL);
+}
 
 /* -----------------------------------------------------------
   Arena pages and page meta data
@@ -45,6 +49,7 @@ mi_arena_pages_t* _mi_heap_ensure_arena_pages(mi_heap_t* heap, mi_arena_t* arena
 bool              _mi_abandoned_page_unown(mi_page_t* page, mi_theap_t* current_theapx);
 
 // defined in `arena-page-alloc.c`
+size_t            _mi_page_full_size(mi_page_t* page);
 void              _mi_arenas_page_free_prim(mi_page_t* page);  // free a page without modifying page_bin stats
 
 #endif

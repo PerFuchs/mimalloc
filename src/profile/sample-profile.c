@@ -261,7 +261,7 @@ size_t _mi_theap_set_profile_sample_rate(mi_theap_t* theap, size_t sample_rate) 
   return old_sample_rate;
 }
 
-static const mi_profiler_t mi_nosample_profiler = { NULL, 0, MI_SAMPLE_RATE_MAX, NULL, NULL, NULL, NULL };
+static const mi_profiler_t mi_nosample_profiler = { NULL, 0, MI_SAMPLE_RATE_MAX, NULL, NULL, NULL, NULL, NULL };
 
 static bool mi_heap_set_profiler(mi_heap_t* heap, mi_profiler_t* profiler) {
   if (!mi_heap_handle_is_valid(heap)) return false;
@@ -323,7 +323,7 @@ mi_decl_export bool mi_profile( mi_profiler_t* profiler) {
 }
 
 bool mi_profiler_start(mi_profiler_t* profiler ) {
-  if (profiler==NULL) return false;
+  if (profiler==NULL || profiler->on_alloc==NULL) return false;
   const bool was_running = ((mi_atomic_or_acq_rel(mi_profiler_pstate(profiler), (size_t)1) & 1) != 0);
   if (was_running) return true;
   // for the main heap, if this is the profiler, start the theap more aggressively
