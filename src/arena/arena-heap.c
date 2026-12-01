@@ -193,7 +193,7 @@ typedef struct mi_heap_move_info_s {
 } mi_heap_move_info_t;
 
 // Free, destroy, or move an owned abandoned page to the target heap
-static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
+static void mi_heap_move_page(const mi_heap_move_info_t* info, mi_page_t* page) {
   mi_heap_t* const heap  = info->heap;
   mi_heap_t* heap_target = info->heap_target;
   mi_assert_internal(mi_page_is_owned(page));
@@ -220,14 +220,20 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
     _mi_arenas_page_free_direct(page, NULL);
   }
   else {
-    // Prepare the destination before charging it, since arena bookkeeping can fall back to the main heap.
+    // move the page to `heap_target` as an abandoned page
+    const size_t sbin = _mi_page_stats_bin(page);
+    mi_arena_t* arena = NULL;
     mi_arena_pages_t* arena_pages = NULL;
-    mi_arena_pages_t* arena_pages_target = NULL;
     size_t slice_index = 0;
-    mi_theap_t* theap_target = info->theap_target;
     if (page->memid.memkind == MI_MEM_ARENA) {
       size_t slice_count;
-      mi_arena_t* const arena = _mi_page_arena_pages(page, &slice_index, &slice_count, &arena_pages);
+      arena = _mi_page_arena_pages(page, &slice_index, &slice_count, &arena_pages);
+    }
+
+    // Resolve the destination before charging it, in case arena setup falls back to the main heap.
+    mi_theap_t* theap_target = info->theap_target;
+    mi_arena_pages_t* arena_pages_target = NULL;
+    if (arena != NULL) {
       arena_pages_target = _mi_heap_ensure_arena_pages(heap_target, arena);
       if mi_unlikely(arena_pages_target==NULL) {
         // if we cannot allocate this, we move it to the main heap instead (which does not require allocation)
@@ -251,20 +257,22 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
       }
     }
 
-    // Move the page to the destination heap.
-    const size_t sbin = _mi_page_stats_bin(page);
-    if (arena_pages != NULL) {
+    // first remove it from the current heap
+    if (arena != NULL) {
       mi_assert_internal(mi_bitmap_is_set(arena_pages->pages, slice_index));
       mi_bitmap_clear(arena_pages->pages, slice_index);
     }
     else {
+      // os allocated
       mi_assert_internal(mi_memid_is_os(page->memid) && page->next == NULL);
       mi_atomic_decrement_relaxed(&heap->os_page_count);
       mi_atomic_increment_relaxed(&heap_target->os_page_count);
     }
     mi_heap_stat_decrease(heap, page_bins[sbin], 1);
     mi_heap_stat_decrease(heap, pages, 1);
-    if (arena_pages_target != NULL) {
+
+    // and then add it to the new target heap
+    if (arena != NULL) {
       mi_assert_internal(mi_bitmap_is_clear(arena_pages_target->pages, slice_index));
       mi_bitmap_set(arena_pages_target->pages, slice_index);
     }
