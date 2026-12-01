@@ -1750,6 +1750,7 @@ static bool test_delete_transfers_charge(void) {
 typedef struct transfer_target_s {
   callback_state_t state;
   const callback_state_t* source;
+  const mi_heap_t* source_heap;
   const void* ptr;
   size_t block_size;
   bool acquired_in_order;
@@ -1760,7 +1761,8 @@ static bool mi_cdecl profile_transfer_target(mi_profiler_t* profiler, mi_heap_t*
   // The main heap can also release pages that predate this profiler.
   if (block_size != target->block_size) return true;
   if (alloc) {
-    target->acquired_in_order = (mi_heap_of(target->ptr) == heap && target->source->release_calls == 0);
+    target->acquired_in_order = (heap == mi_heap_main() && mi_heap_of(target->ptr) == target->source_heap &&
+                                 target->source->release_calls == 0);
   }
   return profile_page(profiler, heap, alloc, bytes, block_size);
 }
@@ -1781,7 +1783,7 @@ static bool test_transfer_to_profiled_heap(bool accept) {
     mi_heap_destroy(heap);
     return false;
   }
-  transfer_target_t target = { CALLBACK_STATE_INIT, &source, ptr, mi_allocated_size(ptr), false };
+  transfer_target_t target = { CALLBACK_STATE_INIT, &source, heap, ptr, mi_allocated_size(ptr), false };
   target.state.accept = accept;
   target.state.profiler.on_page = &profile_transfer_target;
   if (!mi_heap_profile(mi_heap_main(), &target.state.profiler)) {
