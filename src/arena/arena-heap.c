@@ -255,7 +255,6 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
         mi_assert_internal(arena_pages_target!=NULL);
       }
     }
-    if (!_mi_arenas_page_transfer(page, heap, heap_target)) { info->rejected = true; }
     if (arena_pages_target != NULL) {
       mi_assert_internal(mi_bitmap_is_clear(arena_pages_target->pages, slice_index));
       mi_bitmap_set(arena_pages_target->pages, slice_index);
@@ -266,6 +265,8 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
     #endif
     mi_theap_stat_increase(theap_target, page_bins[sbin], 1);
     mi_theap_stat_increase(theap_target, pages, 1);
+
+    if (!_mi_arenas_page_notify_transfer(page, heap)) { info->rejected = true; }
 
     // and abandon in the new heap
     _mi_arenas_page_abandon(page, theap_target);

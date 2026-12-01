@@ -1770,18 +1770,37 @@ static bool test_delete_transfers_charge(void) {
   return (result && state.released_bytes == released && accounting_is_balanced(&state));
 }
 
-// A transferred page is charged to its destination. In release builds a transfer veto
-// reports an error, preserves the allocation, and leaves no charge for the later free.
+typedef struct transfer_target_s {
+  callback_state_t state;
+  const void* ptr;
+  size_t block_size;
+  bool acquired_after_move;
+} transfer_target_t;
+
+static bool mi_cdecl profile_transfer_target(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t bytes, size_t block_size) {
+  transfer_target_t* const target = (transfer_target_t*)profiler;
+  // The main heap can also release pages that predate this profiler.
+  if (block_size != target->block_size) return true;
+  if (alloc) { target->acquired_after_move = (mi_heap_of(target->ptr) == heap); }
+  return profile_page(profiler, heap, alloc, bytes, block_size);
+}
+
+// A moved page produces an acquire and a later release on the destination heap.
+// A transfer veto reports an error and preserves the allocation in release builds.
 static bool test_transfer_to_profiled_heap(bool accept) {
   callback_state_t source = CALLBACK_STATE_INIT;
-  callback_state_t target = CALLBACK_STATE_INIT;
   source.accept = true;
-  target.accept = accept;
-  target.profiler.on_page = &profile_page;
   mi_heap_t* const heap = new_heap(&source);
   if (heap == NULL) return false;
   unsigned char* const ptr = (unsigned char*)mi_heap_malloc(heap, 8 * 1024 * 1024);
-  if (ptr == NULL || !mi_heap_profile(mi_heap_main(), &target.profiler)) {
+  if (ptr == NULL) {
+    mi_heap_destroy(heap);
+    return false;
+  }
+  transfer_target_t target = { CALLBACK_STATE_INIT, ptr, mi_allocated_size(ptr), false };
+  target.state.accept = accept;
+  target.state.profiler.on_page = &profile_transfer_target;
+  if (!mi_heap_profile(mi_heap_main(), &target.state.profiler)) {
     mi_heap_destroy(heap);
     return false;
   }
@@ -1791,12 +1810,13 @@ static bool test_transfer_to_profiled_heap(bool accept) {
   const int transfer_error = errno;
   const bool moved = (mi_heap_contains(mi_heap_main(), ptr) && *ptr == 42);
   mi_free(ptr);
-  mi_heap_collect(mi_heap_main(), true);
   const bool detached = mi_heap_profile(mi_heap_main(), NULL);
-  return (moved && detached && (accept || transfer_error == ENOTSUP) &&
+  const bool target_result = (accept ? accounting_is_balanced(&target.state) :
+                              (transfer_error == ENOTSUP && target.state.acquired_bytes == 0));
+  return (moved && detached && target.acquired_after_move && target_result &&
           source.release_calls == 1 && accounting_is_balanced(&source) &&
-          check_state(&target, 1, (accept ? 1 : 0)) &&
-          (!accept || target.acquired_bytes == source.released_bytes) && accounting_is_balanced(&target));
+          target.state.acquire_calls == 1 && target.state.release_calls == 1 &&
+          target.state.released_bytes == source.released_bytes);
 }
 
 static bool test_subproc_detach_keeps_page_profiler(void) {

@@ -481,7 +481,6 @@ static void mi_arenas_page_init_meta(mi_theap_t* theap, mi_page_t* page, uint8_t
   page->block_recip = (reserved > 1 ? (UINT64_MAX / block_size) + 1 : 1);
   #endif
   page->memid = memid;
-  page->page_profiler_generation = 0;
   page->free_is_zero = memid.initially_zero;
   page->slice_pcommitted = (uint16_t)(commit_size / _mi_os_page_size());
 
@@ -760,12 +759,6 @@ static mi_profiler_t* mi_arenas_page_profiler(const mi_heap_t* heap) {
   return (profiler != NULL && profiler->on_page != NULL ? profiler : NULL);
 }
 
-static mi_profiler_t* mi_arenas_page_release_profiler(const mi_page_t* page, const mi_heap_t* heap) {
-  if (page->page_profiler_generation == 0) return NULL;
-  mi_profiler_t* const profiler = mi_arenas_page_profiler(heap);
-  return (profiler != NULL && page->page_profiler_generation == (mi_profiler_state(profiler) >> 1) ? profiler : NULL);
-}
-
 static void mi_arenas_page_discard(mi_page_t* page, mi_theap_t* current_theapx);
 
 // Charge the requested slices before allocation. If an OS mapping is larger, charge the extra
@@ -774,11 +767,10 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
                                                     bool commit, mi_page_guards_t guards, bool* rejected)
 {
   mi_heap_t* const heap = mi_theap_heap(theap);
-  mi_profiler_t* const profiler = (theap->profile_never ? NULL : mi_arenas_page_profiler(heap));
+  mi_profiler_t* const profiler = mi_arenas_page_profiler(heap);
   if (profiler == NULL) {
     return mi_arenas_page_alloc_fresh(theap, slice_count, block_size, block_alignment, commit, guards);
   }
-  const size_t generation = mi_profiler_state(profiler) >> 1;
   const size_t charge = _mi_size_of_slices(slice_count);
   if (!profiler->on_page(profiler, heap, true, charge, block_size)) {
     *rejected = true;
@@ -799,25 +791,20 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
     profiler->on_page(profiler, heap, false, charge, block_size);
     return NULL;
   }
-  page->page_profiler_generation = generation;
   return page;
 }
 
-bool _mi_arenas_page_transfer(mi_page_t* page, mi_heap_t* source, mi_heap_t* target) {
-  mi_profiler_t* const from = mi_arenas_page_release_profiler(page, source);
+// Report a transfer after the page changes heaps, while it is still owned by the mover.
+bool _mi_arenas_page_notify_transfer(mi_page_t* page, mi_heap_t* source) {
+  mi_heap_t* const target = mi_page_heap(page);
+  mi_profiler_t* const from = mi_arenas_page_profiler(source);
   mi_profiler_t* const to = mi_arenas_page_profiler(target);
-  page->page_profiler_generation = 0;
   if (from == NULL && to == NULL) return true;
   const size_t size = mi_page_full_size(page);
   if (from != NULL) {
     from->on_page(from, source, false, size, page->block_size);
   }
-  if (to != NULL) {
-    const size_t generation = mi_profiler_state(to) >> 1;
-    if (!to->on_page(to, target, true, size, page->block_size)) return false;
-    page->page_profiler_generation = generation;
-  }
-  return true;
+  return (to == NULL || to->on_page(to, target, true, size, page->block_size));
 }
 
 void _mi_arenas_page_free_prim(mi_page_t* page) {
@@ -925,7 +912,7 @@ static void mi_arenas_page_discard(mi_page_t* page, mi_theap_t* current_theapx) 
 // Physically release an empty page whose QSBR state has already been cleared.
 void _mi_arenas_page_free_direct(mi_page_t* page, mi_theap_t* current_theapx) {
   mi_heap_t* const heap = mi_page_heap(page);
-  mi_profiler_t* const profiler = mi_arenas_page_release_profiler(page, heap);
+  mi_profiler_t* const profiler = mi_arenas_page_profiler(heap);
   if (profiler == NULL) {
     mi_arenas_page_discard(page, current_theapx);
     return;

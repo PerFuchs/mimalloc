@@ -48,7 +48,6 @@ static const mi_page_t mi_page_empty = {
   NULL,                   // heap
   NULL, NULL,             // next, prev
   MI_MEMID_STATIC,        // memid
-  0,                      // page_profiler_generation
   #if (MI_PADDING || MI_ENCODE_FREELIST)
   { 0, 0 },               // keys
   #endif

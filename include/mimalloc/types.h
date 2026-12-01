@@ -265,7 +265,6 @@ typedef struct mi_decl_align(64) mi_page_s {
   struct mi_page_s*         next;              // next page owned by the theap with the same `block_size`
   struct mi_page_s*         prev;              // previous page owned by the theap with the same `block_size`
   mi_memid_t                memid;             // const: provenance of the page memory
-  size_t                    page_profiler_generation; // zero if no profiler charged this page
 
   #if (MI_ENCODE_FREELIST || MI_PADDING)
   mi_addr_t                 keys[2];           // const: random keys to encode the free lists and padding canary (see `alloc/page.h`)

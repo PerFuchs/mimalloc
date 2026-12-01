@@ -46,7 +46,7 @@ typedef void   (mi_cdecl mi_profiler_on_snapshot_fun)(mi_profiler_t* profiler);
 // rolls back any accepted charge. With alloc=false, credit the bytes back. Mimalloc ignores the
 // return value. Cached and abandoned pages stay charged. Callbacks can run concurrently on any
 // thread, including during thread and process exit. They must not throw or modify the observed
-// heap or its profiler attachment. They may allocate in a separate heap excluded from profiling.
+// heap or its profiler attachment, including re-entering through other allocator operations.
 typedef bool (mi_cdecl mi_profiler_on_page_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t page_size, size_t block_size);
 
 // A profiler
@@ -71,13 +71,13 @@ extern "C" {
 // attach a profiler to a particular heap only (this stops the profiler; use `mi_profiler_start` to start sampling).
 // `on_free` is only called for allocations sampled by the profiler after it was (last) attached;
 // this makes it safe to switch profilers, or to re-attach a profiler after re-initializing its state.
-// Page releases are likewise delivered only for charges accepted during the current attachment.
-// Attach before the first allocation and keep the attachment until heap destruction to account
-// for every page. Serialize attaching or detaching a page profiler with use of the affected heaps.
-// Use a profiler instance for one attachment scope at a time.
-// Deleting a heap releases each transferred page from the source and charges it to the destination.
-// A destination veto reports ENOTSUP through the error handler and errno, and asserts in debug builds.
-// Without assertions the page still moves, and the destination has no charge to release for it.
+// Page events start at attachment. Attach before the first allocation and keep the profiler
+// attached until heap destruction to balance acquire and release events. A profiler attached
+// later can receive releases for pages it did not acquire. Serialize attaching or detaching
+// a page profiler with use of the affected heaps. Use one attachment scope per profiler instance.
+// After moving a page, mimalloc reports a release to the source and an acquire to the destination.
+// The destination must accept the transfer. Returning false reports ENOTSUP through the error
+// handler and errno, and asserts in debug builds. Without assertions the page stays moved.
 mi_decl_export bool mi_heap_profile(mi_heap_t* heap, mi_profiler_t* profiler);
 
 // disable profiling for a particular heap; useful for a heap that the profiler uses itself for metadata.
