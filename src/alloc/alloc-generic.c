@@ -375,7 +375,7 @@ static mi_theap_t* mi_malloc_generic_admin(mi_theap_t* theap)
     if (!theap->profile_never) {
       mi_heap_t* const heap = mi_theap_heap(theap);
       mi_profiler_t* prof = mi_atomic_load_ptr_acquire(mi_profiler_t, &heap->profiler);
-      const bool prof_enabled = (prof!=NULL && prof->on_alloc!=NULL && mi_profiler_is_enabled(prof));
+      const bool prof_enabled = (prof!=NULL && mi_profiler_is_enabled(prof));
       if (prof_enabled && theap->profile_sample_rate==0) {
         _mi_theap_set_profile_sample_rate(theap,mi_max(1,prof->initial_sample_rate)); // start profiling
       }
