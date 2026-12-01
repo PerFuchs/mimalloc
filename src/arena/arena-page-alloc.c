@@ -738,7 +738,7 @@ mi_page_t* _mi_arenas_page_alloc(mi_theap_t* theap, size_t block_size, size_t bl
   Free a page
 ----------------------------------------------------------- */
 
-static size_t mi_page_full_size(mi_page_t* page) {
+size_t _mi_page_full_size(mi_page_t* page) {
   if (page->memid.memkind == MI_MEM_ARENA) {
     return page->memid.mem.arena.slice_count * MI_ARENA_SLICE_SIZE;
   }
@@ -754,11 +754,6 @@ static size_t mi_page_full_size(mi_page_t* page) {
   else {
     return 0;
   }
-}
-
-static mi_profiler_t* mi_arenas_page_profiler(const mi_heap_t* heap) {
-  mi_profiler_t* const profiler = mi_atomic_load_ptr_acquire(mi_profiler_t, &heap->profiler);
-  return (profiler != NULL && profiler->on_page != NULL ? profiler : NULL);
 }
 
 static void mi_arenas_page_free_direct_ex(mi_page_t* page, mi_theap_t* current_theapx, bool notify_profiler);
@@ -784,7 +779,7 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
     profiler->on_page(profiler, heap, false, charge, block_size);
     return NULL;
   }
-  const size_t full_size = mi_page_full_size(page);
+  const size_t full_size = _mi_page_full_size(page);
   mi_assert_internal(full_size >= charge);
   if (full_size > charge && !profiler->on_page(profiler, heap, true, full_size - charge, block_size)) {
     *rejected = true;
@@ -794,25 +789,6 @@ static mi_page_t* mi_arenas_page_alloc_fresh_charged(mi_theap_t* theap, size_t s
     return NULL;
   }
   return page;
-}
-
-// Report a transfer after the page changes heaps, while it is still owned by the mover.
-void _mi_arenas_page_notify_transfer(mi_page_t* page, mi_heap_t* source) {
-  mi_heap_t* const target = mi_page_heap(page);
-  mi_profiler_t* const from = mi_arenas_page_profiler(source);
-  mi_profiler_t* const to = mi_arenas_page_profiler(target);
-  if (from == NULL && to == NULL) return;
-  const size_t size = mi_page_full_size(page);
-  // Charge the destination first so the page stays accounted for during the transfer.
-  const bool accepted = (to == NULL || to->on_page(to, target, true, size, page->block_size));
-  if mi_unlikely(!accepted) {
-    _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
-    errno = ENOTSUP;
-    mi_assert(accepted);
-  }
-  if (from != NULL) {
-    from->on_page(from, source, false, size, page->block_size);
-  }
 }
 
 void _mi_arenas_page_free_prim(mi_page_t* page) {
@@ -869,7 +845,7 @@ void _mi_arenas_page_free_prim(mi_page_t* page) {
   if (arena != NULL) {
     if (slice_committed > 0) {
       // if committed on-demand, set the commit bits to account commit properly
-      mi_assert_internal(mi_page_full_size(page) >= slice_committed);
+      mi_assert_internal(_mi_page_full_size(page) >= slice_committed);
       const size_t total_slices = slice_committed / MI_ARENA_SLICE_SIZE;  // conservative
       //mi_assert_internal(mi_bitmap_is_clearN(arena->slices_committed, slice_index, total_slices));
       mi_assert_internal(slice_count >= total_slices);
@@ -893,7 +869,7 @@ void _mi_arenas_page_free_prim(mi_page_t* page) {
     if (slice_committed > 0) { mi_memid_os_set_committed(&memid, slice_committed); }  // committed on-demand
   }
   if (mi_page_meta_is_separated(page)) { page->block_size = 0; }  // for assertion checking
-  const size_t full_size = mi_page_full_size(page);
+  const size_t full_size = _mi_page_full_size(page);
   mi_page_meta_memtag_done(page, memid);  // the page meta data cannot be accessed anymore
   _mi_arenas_free(subproc, slice_start, full_size, memid);
 }
@@ -911,7 +887,7 @@ static void mi_arenas_page_free_direct_ex(mi_page_t* page, mi_theap_t* current_t
 
   mi_heap_t* const heap = mi_page_heap(page);
   mi_profiler_t* const profiler = (notify_profiler ? mi_arenas_page_profiler(heap) : NULL);
-  const size_t size = (profiler != NULL ? mi_page_full_size(page) : 0);
+  const size_t size = (profiler != NULL ? _mi_page_full_size(page) : 0);
   const size_t block_size = (profiler != NULL ? page->block_size : 0);
 
   mi_theapx_stat_decrease(heap, current_theapx, page_bins[_mi_page_stats_bin(page)], 1);

@@ -265,7 +265,21 @@ static void mi_heap_move_page(mi_heap_move_info_t* info, mi_page_t* page) {
     mi_theap_stat_increase(theap_target, page_bins[sbin], 1);
     mi_theap_stat_increase(theap_target, pages, 1);
 
-    _mi_arenas_page_notify_transfer(page, heap);
+    mi_profiler_t* const from = mi_arenas_page_profiler(heap);
+    mi_profiler_t* const to = mi_arenas_page_profiler(heap_target);
+    if (from != NULL || to != NULL) {
+      const size_t size = _mi_page_full_size(page);
+      // Charge the destination first so the page stays accounted for during the transfer.
+      const bool accepted = (to == NULL || to->on_page(to, heap_target, true, size, page->block_size));
+      if mi_unlikely(!accepted) {
+        _mi_error_message(ENOTSUP, "the destination profiler rejected a page transfer during heap deletion\n");
+        errno = ENOTSUP;
+        mi_assert(accepted);
+      }
+      if (from != NULL) {
+        from->on_page(from, heap, false, size, page->block_size);
+      }
+    }
 
     // and abandon in the new heap
     _mi_arenas_page_abandon(page, theap_target);
