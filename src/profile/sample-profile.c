@@ -282,6 +282,7 @@ static void mi_profiler_new_generation(mi_profiler_t* profiler) {
 // The new generation must be set before the profiler is published, as otherwise a concurrent free
 // could call `on_free` for a block sampled during a previous attachment (with the same generation).
 static bool mi_profiler_attach(_Atomic(mi_profiler_t*)* slot, mi_profiler_t* profiler) {
+  mi_profiler_stop(profiler);
   mi_profiler_t* expected = NULL;
   if (profiler==NULL) {
     expected = mi_atomic_load_ptr_acquire(mi_profiler_t,slot);
