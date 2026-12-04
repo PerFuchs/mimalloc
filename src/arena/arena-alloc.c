@@ -12,20 +12,19 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc/alloc/page.h"
 #include "mimalloc/heap/subproc.h"
 #include "mimalloc/arena/arena-alloc.h"
+#include "mimalloc/profile/commit-profile.h"   // report changes of `committed` to the profilers
 #include "arena.h"
 
 
-mi_decl_nodiscard bool _mi_arena_commit(mi_subproc_t* subproc, mi_arena_t* arena, void* start, size_t size, bool* is_zero, size_t stat_already_committed) {
+mi_decl_nodiscard bool _mi_arena_commit(mi_subproc_t* subproc, mi_heap_t* heap, mi_arena_t* arena, void* start, size_t size, bool* is_zero, size_t stat_already_committed, bool* vetoed) {
+  if (vetoed != NULL) { *vetoed = false; }
   mi_assert_internal(subproc!=NULL);
   mi_commit_fun_t* const commit_fun = (arena != NULL ? mi_fun_auth_at(mi_commit_fun_t, &arena->commit_fun) : NULL);
   if (commit_fun != NULL) {
     return (*commit_fun)(true, start, size, is_zero, arena->commit_fun_arg);
   }
-  else if (stat_already_committed > 0) {
-    return _mi_os_commit_ex(subproc, start, size, is_zero, stat_already_committed);
-  }
   else {
-    return _mi_os_commit(subproc, start, size, is_zero);
+    return _mi_os_commit_ex(subproc, heap, start, size, is_zero, stat_already_committed, vetoed);
   }
 }
 
@@ -75,14 +74,24 @@ static bool mi_arena_counts_touched(mi_arena_t* arena) {
   return (_mi_os_has_overcommit() && !arena->memid.is_pinned /* huge pages, issue #1236 */);
 }
 
-static void mi_arena_stat_touched(mi_arena_t* arena, size_t touched_slices) {
-  if (touched_slices > 0 && mi_arena_counts_touched(arena)) {
-    mi_subproc_stat_increase(arena->subproc, committed, _mi_size_of_slices(touched_slices));
+// Count `touched_slices` as committed. The profilers were already told about `estimated_slices` of them (see `mi_arena_try_alloc_at`);
+// correct the report if the estimate turned out wrong (which can only happen if the dirty bits changed concurrently).
+static void mi_arena_stat_touched(mi_arena_t* arena, size_t touched_slices, size_t estimated_slices) {
+  if (mi_arena_counts_touched(arena)) {
+    if (touched_slices > 0) {
+      mi_subproc_stat_increase(arena->subproc, committed, _mi_size_of_slices(touched_slices));
+    }
+    if (touched_slices < estimated_slices) {
+      _mi_commit_release(arena->subproc, _mi_size_of_slices(estimated_slices - touched_slices));
+    }
+    else if (touched_slices > estimated_slices) {
+      (void)_mi_commit_acquire(arena->subproc, NULL /* no veto, already touched */, _mi_size_of_slices(touched_slices - estimated_slices));
+    }
   }
 }
 
 static mi_decl_noinline void* mi_arena_try_alloc_at(
-  mi_arena_t* arena, size_t slice_count, size_t alignment, size_t align_offset, bool commit, size_t tseq, mi_memid_t* memid)
+  mi_arena_t* arena, mi_heap_t* heap, size_t slice_count, size_t alignment, size_t align_offset, bool commit, size_t tseq, mi_memid_t* memid, bool* vetoed)
 {
   mi_assert_internal(arena!=NULL);
   mi_assert_internal(slice_count>0);
@@ -94,6 +103,35 @@ static mi_decl_noinline void* mi_arena_try_alloc_at(
   *memid = mi_memid_create_arena(arena, slice_index, slice_count);
   memid->is_pinned = arena->memid.is_pinned;
   memid->is_memtag = arena->memid.is_memtag;
+
+  // The commit state of claimed slices cannot change concurrently.
+  const size_t already_committed = mi_bitmap_popcountN(arena->slices_committed, slice_index, slice_count);
+  const bool all_committed = (already_committed == slice_count);
+
+  // Report the commits to the profilers before anything is changed (such that a veto can be undone by releasing the claim)
+  bool commit_zero = false;
+  size_t touch_estimate = 0;   // slices that are counted as committed once touched
+  if (commit && !all_committed) {
+    // commit requested, but the range is not committed as a whole: commit it now
+    if (!_mi_arena_commit(arena->subproc, heap, arena, p, _mi_size_of_slices(slice_count), &commit_zero, _mi_size_of_slices(already_committed), vetoed)) {
+      // if the commit fails, release ownership, and return NULL;
+      // note: the dirty bits are not yet set so the memory is not considered touched.
+      mi_bbitmap_setN(arena->slices_free, slice_index, slice_count);
+      return NULL;
+    }
+    // set the commit bits
+    mi_bitmap_setN(arena->slices_committed, slice_index, slice_count, NULL);
+  }
+  else if (all_committed && arena->memid.initially_zero && mi_arena_counts_touched(arena)) {
+    // the slices that are not dirty yet are going to be touched and counted as committed
+    const size_t dirty_count = mi_bitmap_popcountN(arena->slices_dirty, slice_index, slice_count);
+    touch_estimate = slice_count - dirty_count;
+    if (!_mi_commit_acquire(arena->subproc, heap, _mi_size_of_slices(touch_estimate))) {
+      mi_bbitmap_setN(arena->slices_free, slice_index, slice_count);
+      if (vetoed != NULL) { *vetoed = true; }
+      return NULL;
+    }
+  }
 
   // set the dirty bits and track which slices become accessible
   size_t touched_slices = 0;  // todo: properly count touched pages for non-zero arenas with a separate bitmap?
@@ -112,23 +150,10 @@ static mi_decl_noinline void* mi_arena_try_alloc_at(
 
   // set commit state
   if (commit) {
-    // commit requested, but the range may not be committed as a whole: ensure it is committed now
-    const size_t already_committed = mi_bitmap_popcountN(arena->slices_committed, slice_index, slice_count);
-    if (already_committed < slice_count) {
-      // not all committed, try to commit now
-      bool commit_zero = false;
-      if (!_mi_arena_commit(arena->subproc, arena, p, _mi_size_of_slices(slice_count), &commit_zero, _mi_size_of_slices(already_committed))) {
-        // if the commit fails, release ownership, and return NULL;
-        // note: this does not roll back dirty bits but that is ok.
-        mi_bbitmap_setN(arena->slices_free, slice_index, slice_count);
-        return NULL;
-      }
+    if (!all_committed) {
       if (commit_zero) {
         memid->initially_zero = true;
       }
-
-      // set the commit bits
-      mi_bitmap_setN(arena->slices_committed, slice_index, slice_count, NULL);
 
       // committed
       #if MI_DEBUG > 1
@@ -142,7 +167,7 @@ static mi_decl_noinline void* mi_arena_try_alloc_at(
     }
     else {
       // already fully committed.
-      mi_arena_stat_touched(arena, touched_slices);
+      mi_arena_stat_touched(arena, touched_slices, touch_estimate);
     }
 
     mi_assert_internal(mi_bitmap_is_setN(arena->slices_committed, slice_index, slice_count));
@@ -158,15 +183,14 @@ static mi_decl_noinline void* mi_arena_try_alloc_at(
   }
   else {
     // no need to commit, but check if it is already fully committed
-    const size_t already_committed = mi_bitmap_popcountN(arena->slices_committed, slice_index, slice_count);
-    memid->initially_committed = (already_committed == slice_count);
+    memid->initially_committed = all_committed;
     if (memid->initially_committed) {
-      mi_arena_stat_touched(arena, touched_slices);
+      mi_arena_stat_touched(arena, touched_slices, touch_estimate);
     }
     else {
       // partly committed.. adjust stats
       mi_bitmap_clearN(arena->slices_committed, slice_index, slice_count);
-      mi_subproc_stat_decrease(arena->subproc, committed, _mi_size_of_slices(already_committed));
+      mi_subproc_committed_decrease(arena->subproc, _mi_size_of_slices(already_committed));
     }
   }
 
@@ -189,29 +213,32 @@ typedef struct mi_arena_alloc_visit_info_s {
   bool        commit;
   size_t      tseq;
   mi_memid_t* memid;
+  mi_heap_t*  heap;
+  bool*       vetoed;   // set if an allocation was refused by a profiler
 } mi_arena_alloc_visit_info_t;
 
 static bool mi_arena_try_alloc_visit(mi_arena_t* arena, const void* arg, void** result) {
   const mi_arena_alloc_visit_info_t* info = (const mi_arena_alloc_visit_info_t*)arg;
   mi_assert_internal(result != NULL);
-  *result = mi_arena_try_alloc_at(arena, info->slice_count, info->alignment, info->align_offset, info->commit, info->tseq, info->memid);
+  *result = mi_arena_try_alloc_at(arena, info->heap, info->slice_count, info->alignment, info->align_offset, info->commit, info->tseq, info->memid, info->vetoed);
   if (*result != NULL) return false; // break
+  if (*info->vetoed) return false;   // break: the commit was refused so searching other arenas would only ask again
   return true; // continue
 }
 
 // allocate slices from the arenas
 static mi_decl_noinline void* mi_arenas_try_find_free(
   mi_heap_t* heap, size_t slice_count, size_t alignment, size_t align_offset,
-  bool commit, bool allow_large, mi_arena_t* req_arena, size_t tseq, int numa_node, mi_memid_t* memid)
+  bool commit, bool allow_large, mi_arena_t* req_arena, size_t tseq, int numa_node, mi_memid_t* memid, bool* vetoed)
 {
   // mi_assert_internal(slice_count <= _mi_slice_count_of_size(MI_ARENA_MAX_CHUNK_OBJ_SIZE));
   // search arena's
-  const mi_arena_alloc_visit_info_t info = { slice_count, alignment, align_offset, commit, tseq, memid };
+  const mi_arena_alloc_visit_info_t info = { slice_count, alignment, align_offset, commit, tseq, memid, heap, vetoed };
   void* p = NULL;
   if (!mi_forall_suitable_arenas(heap, req_arena, tseq, true /* only numa matching */, numa_node, allow_large, &mi_arena_try_alloc_visit, &info, &p)) {
     return p;
   }
-  if (numa_node < 0) return NULL;
+  if (numa_node < 0 || *vetoed) return NULL;
 
   // search again but now regardless of preferred numa affinity
   mi_forall_suitable_arenas(heap, req_arena, tseq, false /* numa non-matching now */, numa_node, allow_large, &mi_arena_try_alloc_visit, &info, &p);
@@ -223,9 +250,10 @@ mi_decl_noinline void* _mi_arenas_try_alloc(
   mi_heap_t* heap,
   size_t slice_count, size_t alignment, size_t align_offset,
   bool commit, bool allow_large,
-  mi_arena_t* req_arena, size_t tseq, int numa_node, mi_memid_t* memid)
+  mi_arena_t* req_arena, size_t tseq, int numa_node, mi_memid_t* memid, bool* vetoed)
 {
   // mi_assert(slice_count <= MI_ARENA_MAX_CHUNK_OBJ_SLICES);
+  *vetoed = false;
   mi_assert_internal(alignment > 0 && mi_is_power_of_two(alignment) && align_offset % MI_ARENA_SLICE_SIZE == 0);
   void* p;
 
@@ -234,8 +262,8 @@ mi_decl_noinline void* _mi_arenas_try_alloc(
   if (claim_count * MI_ARENA_SLICE_SIZE > MI_ARENA_MAX_SIZE) return NULL;
 
   // try to find free slices in the arena's
-  p = mi_arenas_try_find_free(heap, slice_count, alignment, align_offset, commit, allow_large, req_arena, tseq, numa_node, memid);
-  if (p != NULL) return p;
+  p = mi_arenas_try_find_free(heap, slice_count, alignment, align_offset, commit, allow_large, req_arena, tseq, numa_node, memid, vetoed);
+  if (p != NULL || *vetoed) return p;   // found, or refused by a profiler: do not reserve a new arena
 
   // did we need a specific arena?
   if (req_arena != NULL) return NULL;
@@ -258,7 +286,7 @@ mi_decl_noinline void* _mi_arenas_try_alloc(
   }
   // try once more to allocate in the new arena
   mi_assert_internal(req_arena == NULL);
-  p = mi_arenas_try_find_free(heap, slice_count, alignment, align_offset, commit, allow_large, req_arena, tseq, numa_node, memid);
+  p = mi_arenas_try_find_free(heap, slice_count, alignment, align_offset, commit, allow_large, req_arena, tseq, numa_node, memid, vetoed);
   if (p != NULL) return p;
 
   return NULL;
@@ -266,7 +294,7 @@ mi_decl_noinline void* _mi_arenas_try_alloc(
 
 // Allocate from the OS (if allowed)
 void* _mi_arena_os_alloc_aligned(
-  mi_subproc_t* subproc,
+  mi_subproc_t* subproc, mi_heap_t* heap,
   size_t size, size_t alignment, size_t align_offset,
   bool commit, bool allow_large,
   mi_arena_id_t req_arena_id, mi_memid_t* memid)
@@ -278,10 +306,10 @@ void* _mi_arena_os_alloc_aligned(
   }
 
   if (align_offset > 0) {
-    return _mi_os_alloc_aligned_at_offset(subproc, size, alignment, align_offset, commit, allow_large, memid);
+    return _mi_os_alloc_aligned_at_offset(subproc, heap, size, alignment, align_offset, commit, allow_large, memid);
   }
   else {
-    return _mi_os_alloc_aligned(subproc, size, alignment, commit, allow_large, memid);
+    return _mi_os_alloc_aligned(subproc, heap, size, alignment, commit, allow_large, memid);
   }
 }
 
@@ -301,12 +329,14 @@ void* _mi_arenas_alloc_aligned( mi_heap_t* heap,
       alignment <= MI_ARENA_SLICE_ALIGN && align_offset == 0)                 // and good alignment
   {
     const size_t slice_count = _mi_slice_count_of_size(size);
-    void* p = _mi_arenas_try_alloc(heap, slice_count, alignment, 0, commit, allow_large, req_arena, tseq, numa_node, memid);
+    bool vetoed = false;
+    void* p = _mi_arenas_try_alloc(heap, slice_count, alignment, 0, commit, allow_large, req_arena, tseq, numa_node, memid, &vetoed);
     if (p != NULL) return p;
+    if (vetoed) { errno = ENOMEM; return NULL; }  // refused by a profiler: do not fall back to the OS
   }
 
   // fall back to the OS
-  void* p = _mi_arena_os_alloc_aligned(heap->subproc, size, alignment, align_offset, commit, allow_large, req_arena, memid);
+  void* p = _mi_arena_os_alloc_aligned(heap->subproc, heap, size, alignment, align_offset, commit, allow_large, req_arena, memid);
   return p;
 }
 
@@ -430,7 +460,7 @@ static bool mi_arena_purge(mi_arena_t* arena, size_t slice_index, size_t slice_c
   else if (is_zero && arena->memid.initially_zero && mi_arena_counts_touched(arena)) {
     // still committed but no longer touched (e.g. `MADV_DONTNEED` on Linux): the commit is counted again on the next touch
     const size_t dirty = mi_bitmap_popcountN(arena->slices_dirty, slice_index, slice_count);
-    mi_subproc_stat_decrease(arena->subproc, committed, _mi_size_of_slices(dirty));
+    mi_subproc_committed_decrease(arena->subproc, _mi_size_of_slices(dirty));
   }
   if (is_zero && arena->memid.initially_zero) {
     // the range reads as zero again

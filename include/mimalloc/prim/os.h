@@ -31,7 +31,8 @@ size_t        _mi_os_minimal_purge_size(void);
 bool          _mi_os_reset(mi_subproc_t* subproc, void* addr, size_t size, bool eager);
 bool          _mi_os_decommit(mi_subproc_t* subproc, void* addr, size_t size);
 mi_decl_nodiscard bool _mi_os_commit(mi_subproc_t* subproc, void* p, size_t size, bool* is_zero);
-mi_decl_nodiscard bool _mi_os_commit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* is_zero, size_t stat_already_committed);
+// `heap` is the heap charged for the commit (can be NULL); if the commit is vetoed by a profiler, it fails and sets `*vetoed` (if not NULL)
+mi_decl_nodiscard bool _mi_os_commit_ex(mi_subproc_t* subproc, mi_heap_t* heap, void* addr, size_t size, bool* is_zero, size_t stat_already_committed, bool* vetoed);
 bool          _mi_os_guard(void* addr, size_t size, bool is_committed, mi_guard_state_t* gstate);
 bool          _mi_os_unguard(void* addr, size_t size, bool is_committed, mi_guard_state_t* gstate);
 bool          _mi_os_purge(mi_subproc_t* subproc, void* p, size_t size);
@@ -47,11 +48,11 @@ bool          _mi_os_secure_guard_pages_set_within(void* area, size_t area_size,
 int           _mi_os_numa_node(void);
 int           _mi_os_numa_node_count(void);
 
-void*         _mi_os_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid);
+void*         _mi_os_alloc_aligned(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid);
 void*         _mi_os_alloc_with_guards(mi_subproc_t* subproc, size_t size, bool commit, bool allow_large, mi_memid_t* memid);
 void          _mi_os_free_with_guards(mi_subproc_t* subproc, mi_memid_t memid);
 void          _mi_os_stats_bootstrap_merge(mi_subproc_t* subproc);
-void*         _mi_os_alloc_aligned_at_offset(mi_subproc_t* subproc, size_t size, size_t alignment, size_t align_offset, bool commit, bool allow_large, mi_memid_t* memid);
+void*         _mi_os_alloc_aligned_at_offset(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t alignment, size_t align_offset, bool commit, bool allow_large, mi_memid_t* memid);
 
 void*         _mi_os_get_aligned_hint(size_t try_alignment, size_t size);
 bool          _mi_os_canuse_large_page(size_t size, size_t alignment);

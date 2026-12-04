@@ -256,7 +256,7 @@ static bool test_os_aligned_offset_stats(void) {
       const int64_t committed = subproc->stats.committed.current;
       const int64_t reserved = subproc->stats.reserved.current;
       mi_memid_t memid;
-      void* p = _mi_os_alloc_aligned_at_offset(subproc, size, alignment, offsets[i], commit != 0, false, &memid);
+      void* p = _mi_os_alloc_aligned_at_offset(subproc, NULL, size, alignment, offsets[i], commit != 0, false, &memid);
       if (p == NULL) return false;
       result = result && ((mi_addr(p) + offsets[i]) % alignment == 0);
       _mi_os_free(subproc, p, size, memid);
@@ -272,7 +272,7 @@ static bool test_os_canuse_thp(void) {
   if (!_mi_os_canuse_large_page(lpsize, lpsize)) return check_skip("no large OS page size");
   mi_subproc_t* subproc = mi_theap_subproc(mi_theap_get_default());
   mi_memid_t memid;
-  uint8_t* p = (uint8_t*)_mi_os_alloc_aligned(subproc, 3*lpsize, lpsize, false, false, &memid);
+  uint8_t* p = (uint8_t*)_mi_os_alloc_aligned(subproc, NULL, 3*lpsize, lpsize, false, false, &memid);
   if (p == NULL) return false;
   const bool result = (!_mi_os_canuse_thp(p, 0) &&
                        !_mi_os_canuse_thp(p, lpsize - 1) &&
@@ -291,7 +291,7 @@ static bool test_os_allow_large(void) {
   mi_subproc_t* subproc = mi_theap_subproc(mi_theap_get_default());
   const size_t size = mi_align_up(2 * MI_MiB, _mi_os_large_page_size());
   mi_memid_t memid;
-  void* p = _mi_os_alloc_aligned(subproc, size, _mi_os_large_page_size(), true, true, &memid);
+  void* p = _mi_os_alloc_aligned(subproc, NULL, size, _mi_os_large_page_size(), true, true, &memid);
   mi_option_set(mi_option_allow_large_os_pages, allow_large);
   if (p == NULL) return false;
   bool result = true;
@@ -315,7 +315,7 @@ static bool test_arena_reject_pinned(void) {
   const size_t arena_count = mi_arenas_get_count(subproc);
   const size_t size = MI_ARENA_MIN_SIZE;
   mi_memid_t memid;
-  void* p = _mi_os_alloc_aligned(subproc, size, MI_ARENA_ALIGNMENT, false, false, &memid);
+  void* p = _mi_os_alloc_aligned(subproc, NULL, size, MI_ARENA_ALIGNMENT, false, false, &memid);
   if (p == NULL) return false;
   // Leave the memory uncommitted: rejection must not access the supplied area.
   if (mi_manage_os_memory(p, size, true, true, true, -1)) return false;
