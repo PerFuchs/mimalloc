@@ -10,6 +10,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc/alloc/page.h"
 #include "mimalloc/profile/sample-guarded.h"
 #include "mimalloc/profile/sample-profile.h"
+#include "mimalloc/profile/commit-profile.h"
 #include "mimalloc/prim/os.h"   // _mi_os_is_elevated
 
 //----------------------------------------------------------------------------
@@ -409,6 +410,24 @@ static bool mi_profilers_remove(_Atomic(mi_profiler_t*)* slots, mi_profiler_t* p
     }
   }
   return removed;
+}
+
+// Report a change of the sub-process `committed` statistic to the `on_commit` callbacks of its profilers (see `profile/commit-profile.h`).
+bool _mi_commit_notify(mi_subproc_t* subproc, mi_heap_t* heap, bool commit, size_t size, bool can_veto) {
+  for (size_t i = 0; i < MI_PROFILERS_MAX; i++) {
+    mi_profiler_t* const profiler = mi_atomic_load_ptr_acquire(mi_profiler_t, &subproc->profilers[i]);
+    if (profiler == NULL || profiler->on_commit == NULL) continue;
+    if (!profiler->on_commit(profiler, heap, commit, size) && commit && can_veto) {
+      // release the profilers that accepted the increase
+      while (i > 0) {
+        i--;
+        mi_profiler_t* const accepted = mi_atomic_load_ptr_acquire(mi_profiler_t, &subproc->profilers[i]);
+        if (accepted != NULL && accepted->on_commit != NULL) { accepted->on_commit(accepted, NULL, false, size); }
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 // Called when a stopped profiler is attached: the fresh generation ensures `on_free` is

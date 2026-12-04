@@ -52,6 +52,24 @@ typedef void   (mi_cdecl mi_profiler_on_snapshot_fun)(mi_profiler_t* profiler);
 // it can be called again recursively. Either do not use the profiled heap inside the callback, or make it reentrant.
 typedef bool (mi_cdecl mi_profiler_on_page_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool alloc, size_t page_size, size_t block_size);
 
+// Called for every change of the `committed` statistic of the sub-process (the memory that is committed from the OS), by the
+// profilers attached to the sub-process (using `mi_profile` or `mi_subproc_profile`). It is called even while sampling is stopped
+// (a profiler with only `on_commit` and `on_alloc` NULL never samples), and also for heaps that have profiling disabled.
+// The accepted increases (`commit` is `true`) minus the decreases (`commit` is `false`) equal the change of `committed` since
+// the profiler was attached. With multiple profilers, they are called in slot order.
+// An increase is reported before the memory becomes accessible and before any system call that maps or commits it. `heap` is the
+// heap whose allocation causes the increase if known, and NULL otherwise (for example for meta-data, purging, or freeing).
+// Returning `false` for an increase attributed to a `heap` vetoes it: any claimed memory is released, the allocation fails like
+// out-of-memory, and the profilers that accepted the increase before are
+// released again with a decrease. The return value is ignored for decreases and for increases without a `heap`.
+// Some operations report a decrease followed by an increase of the same size (for example when an arena is reserved on a system
+// with overcommit): this is a net zero change.
+// The callback may be called concurrently from any thread, for any heap (including the main heap), and while internal mimalloc
+// locks are held. It must not allocate, free, or call into mimalloc as that can deadlock or recurse; mimalloc does not guard
+// against reentrancy. Attach the profiler once and keep it attached: detaching it while other threads run is not supported
+// as the increases and decreases would no longer balance. See `mi_profile` for the lifetime rules.
+typedef bool (mi_cdecl mi_profiler_on_commit_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool commit, size_t size);
+
 // A profiler
 // All fields are considered immutable such that they can be copied and accessed concurrently. All fields except `version` can be NULL/0.
 struct mi_profiler_s {
@@ -68,7 +86,7 @@ struct mi_profiler_s {
   mi_profiler_on_realloc_inplace_fun* on_realloc_inplace;    // (as yet unused) called on in-place reallocation of a previous sampled allocation (may be called concurrently)
   mi_profiler_on_snapshot_fun*        on_snapshot;           // called on mi_profiler_snapshot() (only one thread at a time)
   mi_profiler_on_page_fun*            on_page;               // called when a page is acquired for or released from a heap the profiler is attached to (even while sampling is stopped)
-  void*                               reserved3;             // reserved by mimalloc
+  mi_profiler_on_commit_fun*          on_commit;             // called on every change of the sub-process `committed` statistic (even while sampling is stopped)
   // ... more user fields allowed
 };
 

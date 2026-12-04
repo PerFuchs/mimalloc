@@ -26,6 +26,7 @@ The arena allocation needs to be thread safe and we use an atomic bitmap to allo
 #include "mimalloc/alloc/page.h"
 #include "mimalloc/heap/subproc.h"
 #include "mimalloc/arena/arena.h"
+#include "mimalloc/profile/commit-profile.h"   // report changes of `committed` to the profilers
 #include "arena.h"
 
 mi_heap_t* _mi_arena_heap_main(const mi_arena_t* arena) {
@@ -311,18 +312,18 @@ bool _mi_arena_reserve(mi_subproc_t* subproc, size_t req_size, bool allow_large,
   // on an OS with overcommit (Linux) we don't count the commit yet as it is on-demand. Once a slice
   // is actually allocated for the first time it will be counted.
   const bool adjust = (overcommit && arena_commit);
-  if (adjust) { mi_subproc_stat_adjust_decrease( subproc, committed, arena_reserve); }
+  if (adjust) { mi_subproc_stat_adjust_decrease( subproc, committed, arena_reserve); _mi_commit_release(subproc, arena_reserve); }
   // and try to reserve the arena
   int err = mi_reserve_os_memory_ex2(subproc, arena_reserve, arena_commit, allow_large, false /* exclusive? */, arena_id);
   if (err != 0) {
-    if (adjust) { mi_subproc_stat_adjust_increase( subproc, committed, arena_reserve); } // roll back
+    if (adjust) { mi_subproc_stat_adjust_increase( subproc, committed, arena_reserve); (void)_mi_commit_acquire(subproc, NULL, arena_reserve); } // roll back
     // failed to allocate: try a smaller size arena as fallback?
     const size_t small_arena_reserve = 4 * MI_ARENA_MIN_SIZE; // 128 MiB (or 32 MiB on 32-bit)
     if (arena_reserve > small_arena_reserve && small_arena_reserve > req_size) {
       // try again
-      if (adjust) { mi_subproc_stat_adjust_decrease(subproc, committed, small_arena_reserve); }
+      if (adjust) { mi_subproc_stat_adjust_decrease(subproc, committed, small_arena_reserve); _mi_commit_release(subproc, small_arena_reserve); }
       err = mi_reserve_os_memory_ex2(subproc, small_arena_reserve, arena_commit, allow_large, false /* exclusive? */, arena_id);
-      if (err != 0 && adjust) { mi_subproc_stat_adjust_increase( subproc, committed, small_arena_reserve); } // roll back
+      if (err != 0 && adjust) { mi_subproc_stat_adjust_increase( subproc, committed, small_arena_reserve); (void)_mi_commit_acquire(subproc, NULL, small_arena_reserve); } // roll back
     }
   }
   return (err==0);
@@ -765,7 +766,7 @@ static int mi_reserve_os_memory_ex2(mi_subproc_t* subproc, size_t size, bool com
     return ENOMEM;
   }
   mi_memid_t memid;
-  void* start = _mi_os_alloc_aligned(subproc, size, MI_ARENA_ALIGNMENT, commit, allow_large, &memid);
+  void* start = _mi_os_alloc_aligned(subproc, NULL, size, MI_ARENA_ALIGNMENT, commit, allow_large, &memid);
   if (start == NULL) return ENOMEM;
   if (!mi_manage_os_memory_ex2(subproc, start, size, -1 /* numa node */, exclusive, memid, NULL, NULL, arena_id)) {
     _mi_os_free_ex(subproc, start, size, commit, memid);

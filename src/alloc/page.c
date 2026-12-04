@@ -1051,7 +1051,7 @@ bool _mi_page_extend_free(mi_theap_t* theap, mi_page_t* page) {
     }
     if (needed_commit > slice_committed) {
       mi_assert_internal(((needed_commit - slice_committed) % _mi_os_page_size()) == 0);
-      if (!_mi_os_commit(mi_theap_subproc(theap), mi_page_slice_start(page) + slice_committed, needed_commit - slice_committed, NULL)) {
+      if (!_mi_os_commit_ex(mi_theap_subproc(theap), mi_theap_heap(theap), mi_page_slice_start(page) + slice_committed, needed_commit - slice_committed, NULL, 0, NULL)) {
         return false;
       }
       mi_assert_internal(needed_commit <= UINT16_MAX * _mi_os_page_size());

@@ -1631,6 +1631,25 @@ void mi_stats_merge(void);
 /// against reentrancy: it must either not allocate from or free to the profiled heap, or
 /// be reentrant.
 ///
+/// **Commit accounting**
+///
+/// A profiler with an `on_commit` callback attached to a subprocess (with mi_profile() or
+/// mi_subproc_profile()) is notified of every change of the `committed` statistic of that
+/// subprocess, even while sampling is stopped. This can be used to track or limit the
+/// memory that is committed from the OS. The accepted increases minus the decreases equal the
+/// change of `committed` since the profiler was attached. An increase is reported before the
+/// memory becomes accessible and before any system call that maps or commits it. The callback
+/// receives the heap that causes the increase (or `NULL` if unknown, as for meta-data).
+/// Returning `false` for an increase attributed to a heap vetoes it: nothing is committed, the
+/// allocation fails like out-of-memory (and mimalloc does not try to reserve a new arena or to
+/// use the OS directly instead), and other commit profilers that accepted the increase
+/// before are released again with a decrease. The return value is ignored for decreases and for
+/// increases without a heap. The callback may be called from any thread and for any heap
+/// (including the main heap), even while mimalloc locks are held, so it must not allocate
+/// from or free to mimalloc, and must be thread-safe. Attach a commit profiler once, and keep it
+/// attached while other threads can still allocate, as otherwise the increases and
+/// decreases do not balance.
+///
 /// **Environment-based profiling**
 ///
 /// When both `MI_SECURE=0` and `MI_SECURE_ENV=0`, `MIMALLOC_PROFILE=<basename>`

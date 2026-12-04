@@ -621,6 +621,259 @@ static void test_page_profiler(void) {
   CHECK("page profiler: page-only profiler does not sample", test_page_only_no_sampling());
 }
 
+// ---------------------------------------------------------------------------
+// Commit accounting with `on_commit` (single threaded; the profiler is attached to the main sub-process)
+// ---------------------------------------------------------------------------
+
+typedef struct commit_profiler_s {
+  mi_profiler_t profiler;
+  int64_t balance;          // accepted increases minus decreases since attach
+  int64_t limit;            // veto an increase for a heap if the balance would exceed this
+  bool    deny_all;         // veto every increase for a heap
+  size_t  increases;
+  size_t  decreases;
+  size_t  vetoes;
+  size_t  errors;           // zero sized calls, or a veto without a heap
+  size_t  heapless_increases;
+} commit_profiler_t;
+
+static bool mi_cdecl on_commit(mi_profiler_t* profiler, mi_heap_t* heap, bool commit, size_t size) {
+  commit_profiler_t* const cp = (commit_profiler_t*)profiler;
+  if (size == 0) { cp->errors++; }
+  if (!commit) {
+    cp->balance -= (int64_t)size;
+    cp->decreases++;
+    return true;
+  }
+  if (heap != NULL && (cp->deny_all || cp->balance + (int64_t)size > cp->limit)) {
+    cp->vetoes++;
+    return false;
+  }
+  if (heap == NULL) { cp->heapless_increases++; }
+  cp->balance += (int64_t)size;
+  cp->increases++;
+  return true;
+}
+
+static void commit_profiler_init(commit_profiler_t* cp) {
+  static const mi_profiler_t commit_only = { MI_PROFILE_VERSION, "commit", NULL, 0, 0, false, NULL, NULL, NULL, NULL, NULL, &on_commit };
+  memset(cp, 0, sizeof(*cp));
+  cp->profiler = commit_only;
+  cp->limit = INT64_MAX;
+}
+
+// The `committed` statistic of the main sub-process (`mi_process_info` clamps it at zero, and it can be temporarily negative as
+// memory that was allocated before it was observed can be released early with `MIMALLOC_PURGE_DELAY=0`).
+static int64_t committed_now(void) {
+  return mi_heap_main()->subproc->stats.committed.current;
+}
+
+// The change of the `committed` statistic since the profiler was attached must be the balance.
+typedef struct commit_check_s {
+  commit_profiler_t cp;
+  int64_t base;
+} commit_check_t;
+
+static bool commit_check_attach(commit_check_t* cc) {
+  commit_profiler_init(&cc->cp);
+  if (!mi_profile(&cc->cp.profiler)) return false;
+  cc->base = committed_now();
+  return true;
+}
+
+static bool commit_check_balanced(const commit_check_t* cc) {
+  return (cc->cp.errors == 0 && cc->cp.balance == committed_now() - cc->base);
+}
+
+static bool test_commit_balance(void) {
+  commit_check_t cc;
+  if (!commit_check_attach(&cc)) return false;
+  mi_heap_t* const heap = mi_heap_new();
+  bool result = (heap != NULL);
+  if (result) {
+    void* ptrs[16];
+    size_t n = 0;
+    const size_t sizes[] = { 1, 37, 8192, 65536, 1024 * 1024, 8 * 1024 * 1024 };
+    for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) { ptrs[n++] = mi_heap_malloc(heap, sizes[i]); }
+    ptrs[n++] = mi_heap_malloc_aligned(heap, 97, 1024 * 1024);
+    ptrs[n++] = mi_heap_zalloc(heap, 128);
+    ptrs[n++] = mi_heap_malloc(heap, mi_arena_max_object_size() + 1024 * 1024);
+    for (size_t i = 0; i < n; i++) { result = result && ptrs[i] != NULL; }
+    result = result && cc.cp.increases > 0 && commit_check_balanced(&cc);
+    for (size_t i = 0; i < n; i++) { mi_free(ptrs[i]); }
+    result = result && commit_check_balanced(&cc);
+    mi_heap_destroy(heap);
+    mi_collect(true);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  return (result && cc.cp.vetoes == 0);
+}
+
+// A vetoed commit fails the allocation like out-of-memory and leaves everything unchanged.
+static bool test_commit_veto(size_t size, size_t alignment, bool disallow_arena) {
+  const long disallow_arena_alloc = mi_option_get(mi_option_disallow_arena_alloc);
+  if (disallow_arena) { mi_option_enable(mi_option_disallow_arena_alloc); }
+  commit_check_t cc;
+  bool result = commit_check_attach(&cc);
+  mi_heap_t* const heap = mi_heap_new();
+  result = result && (heap != NULL);
+  if (result) {
+    cc.cp.deny_all = true;
+    const int64_t before = committed_now();
+    errno = 0;
+    void* p = (alignment != 0 ? mi_heap_malloc_aligned(heap, size, alignment) : mi_heap_malloc(heap, size));
+    // memory that was committed (and touched) before can be used without a new commit
+    if (p == NULL) {
+      result = result && errno == ENOMEM && cc.cp.vetoes >= 1 && committed_now() == before && commit_check_balanced(&cc);
+    }
+    else {
+      mi_free(p);
+    }
+    cc.cp.deny_all = false;
+    p = (alignment != 0 ? mi_heap_malloc_aligned(heap, size, alignment) : mi_heap_malloc(heap, size));
+    result = result && p != NULL && commit_check_balanced(&cc);
+    if (p != NULL && alignment != 0) { result = result && ((uintptr_t)p % alignment == 0); }
+    mi_free(p);
+    mi_heap_destroy(heap);
+    mi_collect(true);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  mi_option_set(mi_option_disallow_arena_alloc, disallow_arena_alloc);
+  return result;
+}
+
+// The memory that is allocated from the OS directly can be refused and is never committed.
+static bool test_commit_veto_os_page(void) {
+  commit_check_t cc;
+  bool result = commit_check_attach(&cc);
+  mi_heap_t* const heap = mi_heap_new();
+  result = result && (heap != NULL);
+  if (result) {
+    const size_t size = mi_arena_max_object_size() + 1024 * 1024;
+    cc.cp.deny_all = true;
+    const int64_t before = committed_now();
+    errno = 0;
+    void* p = mi_heap_malloc(heap, size);
+    result = result && p == NULL && errno == ENOMEM && cc.cp.vetoes >= 1 && committed_now() == before && commit_check_balanced(&cc);
+    p = mi_heap_malloc_aligned(heap, 97, 16 * 1024 * 1024);
+    result = result && p == NULL && committed_now() == before && commit_check_balanced(&cc);
+    cc.cp.deny_all = false;
+    p = mi_heap_malloc(heap, size);
+    result = result && p != NULL && cc.cp.balance > 0 && commit_check_balanced(&cc);
+    mi_free(p);
+    mi_heap_destroy(heap);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  return result;
+}
+
+// With a limit, allocations fail once the limit is reached (even after the arenas are filled) and work again if the limit is raised.
+static bool test_commit_limit(void) {
+  commit_check_t cc;
+  bool result = commit_check_attach(&cc);
+  mi_heap_t* const heap = mi_heap_new();
+  result = result && (heap != NULL);
+  void* ptrs[256];
+  size_t n = 0;
+  if (result) {
+    const int64_t limit = cc.cp.balance + 48 * 1024 * 1024;
+    cc.cp.limit = limit;
+    bool failed_alloc = false;
+    for (; n < sizeof(ptrs)/sizeof(ptrs[0]); n++) {
+      errno = 0;
+      ptrs[n] = mi_heap_malloc(heap, 1024 * 1024);
+      if (ptrs[n] == NULL) { failed_alloc = true; result = result && errno == ENOMEM; break; }
+      memset(ptrs[n], 1, 1024 * 1024);
+    }
+    result = result && failed_alloc && cc.cp.vetoes >= 1 && cc.cp.balance <= limit && commit_check_balanced(&cc);
+    cc.cp.limit = INT64_MAX;
+    void* const p = mi_heap_malloc(heap, 1024 * 1024);
+    result = result && p != NULL;
+    mi_free(p);
+    for (size_t i = 0; i < n; i++) { mi_free(ptrs[i]); }
+    mi_heap_destroy(heap);
+    mi_collect(true);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  return result;
+}
+
+// A veto by a later profiler releases the profilers that accepted the commit before.
+static bool test_commit_multiple_profilers(void) {
+  #if MI_PROFILERS_MAX > 2
+  commit_check_t first;
+  commit_check_t second;
+  bool result = commit_check_attach(&first);
+  commit_profiler_init(&second.cp);
+  second.cp.profiler.name = "commit2";
+  result = result && mi_profile(&second.cp.profiler);
+  second.base = committed_now();
+  mi_heap_t* const heap = mi_heap_new();
+  result = result && (heap != NULL);
+  if (result) {
+    second.cp.deny_all = true;
+    const size_t size = mi_arena_max_object_size() + 1024 * 1024;
+    const int64_t before = committed_now();
+    errno = 0;
+    void* p = mi_heap_malloc(heap, size);
+    result = result && p == NULL && errno == ENOMEM && second.cp.vetoes >= 1 && committed_now() == before;
+    // the first profiler accepted but was released again
+    result = result && first.cp.increases >= 1 && first.cp.decreases >= 1 && first.cp.balance == second.cp.balance && first.cp.balance == committed_now() - first.base;
+    second.cp.deny_all = false;
+    p = mi_heap_malloc(heap, size);
+    result = result && p != NULL && first.cp.balance == second.cp.balance && commit_check_balanced(&first);
+    mi_free(p);
+    mi_heap_destroy(heap);
+    mi_collect(true);
+    result = result && first.cp.balance == second.cp.balance && commit_check_balanced(&first);
+  }
+  mi_profile_detach(&second.cp.profiler);
+  mi_profile_detach(&first.cp.profiler);
+  return (result && first.cp.errors == 0 && second.cp.errors == 0);
+  #else
+  return true;
+  #endif
+}
+
+// A heap that is destroyed in another thread than where it was used is still balanced.
+static bool test_commit_free_in_other_heap(void) {
+  commit_check_t cc;
+  bool result = commit_check_attach(&cc);
+  if (result) {
+    mi_heap_t* const heap = mi_heap_new();
+    result = (heap != NULL);
+    void* p = (heap != NULL ? mi_heap_malloc(heap, 8 * 1024 * 1024) : NULL);
+    result = result && p != NULL;
+    mi_heap_delete(heap);   // the page moves to the main heap
+    result = result && commit_check_balanced(&cc);
+    mi_free(p);
+    mi_collect(true);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  return result;
+}
+
+static void test_commit_profiler(void) {
+  CHECK("commit profiler: balance", test_commit_balance());
+  CHECK("commit profiler: veto tiny", test_commit_veto(1, 0, false));
+  CHECK("commit profiler: veto small", test_commit_veto(37, 0, false));
+  CHECK("commit profiler: veto 64KiB", test_commit_veto(65536, 0, false));
+  CHECK("commit profiler: veto 1MiB", test_commit_veto(1024 * 1024, 0, false));
+  CHECK("commit profiler: veto 8MiB", test_commit_veto(8 * 1024 * 1024, 0, false));
+  CHECK("commit profiler: veto aligned", test_commit_veto(97, 1024 * 1024, false));
+  CHECK("commit profiler: veto small, no arenas", test_commit_veto(37, 0, true));
+  CHECK("commit profiler: veto 8MiB, no arenas", test_commit_veto(8 * 1024 * 1024, 0, true));
+  CHECK("commit profiler: veto OS page", test_commit_veto_os_page());
+  CHECK("commit profiler: limit", test_commit_limit());
+  CHECK("commit profiler: veto by one of two profilers", test_commit_multiple_profilers());
+  CHECK("commit profiler: heap delete", test_commit_free_in_other_heap());
+}
+
 int main(void) {
   mi_profile(&my_profiler.profiler);
   mi_profiler_start(&my_profiler.profiler);
@@ -638,6 +891,7 @@ int main(void) {
   test_profiler_multiple();
   test_profiler_version();
   test_page_profiler();
+  test_commit_profiler();
 
   return print_test_summary();
 }

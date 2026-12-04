@@ -20,6 +20,7 @@ and meta data of a fresh arena or OS page and initialize it. Also frees pages ag
 #include "mimalloc/profile/sample-guarded.h"  // _mi_page_unguard_all
 #include "mimalloc/arena/arena-page.h"
 #include "arena-page.h"
+#include "mimalloc/profile/commit-profile.h"   // report changes of `committed` to the profilers
 
 /* -----------------------------------------------------------
   Guard pages in front of and right after the blocks of a page.
@@ -178,7 +179,7 @@ static bool mi_arena_page_meta_ensure_committed(mi_arena_t* arena, uint8_t* slic
     // the following assertion does not hold in a concurrent setting..
     // mi_assert_internal(mi_bitmap_is_clearN(arena->slices_committed, meta_slice_index, meta_slice_count));
     const size_t commit_size = meta_slice_count * MI_ARENA_SLICE_SIZE;
-    if (!_mi_arena_commit(arena->subproc, arena, meta_slices, commit_size, NULL, 0)) {
+    if (!_mi_arena_commit(arena->subproc, NULL /* page meta data is not vetoable */, arena, meta_slices, commit_size, NULL, 0, NULL)) {
       return false;
     }
     mi_bitmap_setN(arena->slices_committed, meta_slice_index, meta_slice_count, NULL);
@@ -190,14 +191,14 @@ static bool mi_arena_page_meta_ensure_committed(mi_arena_t* arena, uint8_t* slic
 // Try to allocate slices from free space in the arena's, and return the separate page meta data (if available) in `*ppage_meta`.
 // For an `os_align` page, the first block (at `MI_PAGE_ALIGN` if the page meta data is in front) is `block_alignment` aligned.
 static uint8_t* mi_arenas_page_alloc_from_slices(mi_theap_t* theap, size_t slice_count, size_t block_alignment, bool os_align, bool commit, bool allow_large,
-                                                 mi_memid_t* memid, mi_arena_pages_t** parena_pages, mi_page_t** ppage_meta) {
+                                                 mi_memid_t* memid, mi_arena_pages_t** parena_pages, mi_page_t** ppage_meta, bool* vetoed) {
   mi_heap_t* const heap = mi_theap_heap(theap);
   mi_tld_t*  const tld  = theap->tld;
   const int numa_node = (heap->numa_node >= 0 ? heap->numa_node : tld->numa_node);
   const size_t alignment    = (os_align ? block_alignment : MI_ARENA_SLICE_ALIGN);
   const size_t align_offset = (os_align && !MI_PAGE_META_IS_SEPARATED ? MI_PAGE_ALIGN : 0);
 
-  uint8_t* const start = (uint8_t*)_mi_arenas_try_alloc(heap, slice_count, alignment, align_offset, commit, allow_large, heap->exclusive_arena, tld->thread_seq, numa_node, memid);
+  uint8_t* const start = (uint8_t*)_mi_arenas_try_alloc(heap, slice_count, alignment, align_offset, commit, allow_large, heap->exclusive_arena, tld->thread_seq, numa_node, memid, vetoed);
   if (start == NULL) return NULL;
   mi_arena_t* const arena = mi_memid_arena(*memid);
 
@@ -274,7 +275,7 @@ static uint8_t* mi_arenas_page_alloc_from_os(mi_heap_t* heap, size_t slice_count
   #else
   const size_t page_meta_size = sizeof(mi_page_t);
   #endif
-  uint8_t* const os_start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, alloc_size + page_offset, os_alignment, 0 /* align offset */, false /* commit */, false /* allow large */, req_arena, memid);
+  uint8_t* const os_start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, heap, alloc_size + page_offset, os_alignment, 0 /* align offset */, false /* commit */, false /* allow large */, req_arena, memid);
   if (os_start==NULL) return NULL;
   uint8_t* const start = os_start + page_offset;
 
@@ -282,9 +283,9 @@ static uint8_t* mi_arenas_page_alloc_from_os(mi_heap_t* heap, size_t slice_count
   uint8_t* const page_meta_start = os_start + _mi_size_of_slices(MI_ARENA_GUARD_SLICES);
   mi_assert_internal(page_meta_start + mi_align_up(page_meta_size,_mi_os_page_size()) + _mi_os_secure_guard_page_size() <= start);
   bool is_zero;
-  bool ok = _mi_arena_commit(heap->subproc,req_arena,page_meta_start,page_meta_size,&is_zero,page_meta_size /* don't count in stats? */);
+  bool ok = _mi_arena_commit(heap->subproc,NULL /* page meta data is not vetoable */,req_arena,page_meta_start,page_meta_size,&is_zero,page_meta_size /* don't count in stats? */,NULL);
   if (ok && commit) {
-    ok = _mi_arena_commit(heap->subproc,req_arena,start,alloc_size,NULL,0);
+    ok = _mi_arena_commit(heap->subproc,heap,req_arena,start,alloc_size,NULL,0,NULL);
   }
   if (!ok) { _mi_os_free(heap->subproc,os_start,alloc_size+page_offset,*memid); return NULL; }
   if (!is_zero && !memid->initially_zero) {
@@ -323,11 +324,11 @@ static uint8_t* mi_arenas_page_alloc_from_os(mi_heap_t* heap, size_t slice_count
   uint8_t* start;
   if (os_align) {
     // note: slice_count already includes the page meta data (of MI_PAGE_ALIGN size) in front of the aligned block
-    start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, alloc_size, block_alignment, page_alignment /* align offset */, commit, allow_large, heap->exclusive_arena, memid);
+    start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, heap, alloc_size, block_alignment, page_alignment /* align offset */, commit, allow_large, heap->exclusive_arena, memid);
     mi_assert_internal(start==NULL || mi_is_aligned(start + page_alignment, block_alignment));
   }
   else {
-    start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, alloc_size, page_alignment, 0 /* align offset */, commit, allow_large, heap->exclusive_arena, memid);
+    start = (uint8_t*)_mi_arena_os_alloc_aligned(heap->subproc, heap, alloc_size, page_alignment, 0 /* align offset */, commit, allow_large, heap->exclusive_arena, memid);
   }
   if (start == NULL) return NULL;
   *ppage_meta = NULL;
@@ -347,16 +348,18 @@ static uint8_t* mi_arenas_page_alloc_fresh_area(mi_theap_t* theap, size_t slice_
   // try to allocate from free space in arena's
   // (for a large alignment only if we cannot use the OS, as the OS does not commit the unaligned part)
   uint8_t* slice_start = NULL;
+  bool vetoed = false;   // a profiler refused to commit memory for this page
   const bool os_allowed = (heap->exclusive_arena == NULL && !mi_option_is_enabled(mi_option_disallow_os_alloc));
   const size_t extra_slices = (os_align ? block_alignment/MI_ARENA_SLICE_SIZE - 1 : 0);  // see `mi_arena_try_claim`
   if (!mi_option_is_enabled(mi_option_disallow_arena_alloc) &&       // allowed to allocate from arena's?
       (!os_align || !os_allowed) &&                                  // not a large alignment that we can allocate from the OS
       slice_count + extra_slices <= mi_arena_max_object_size()/MI_ARENA_SLICE_SIZE) // and not too large
   {
-    slice_start = mi_arenas_page_alloc_from_slices(theap, slice_count, block_alignment, os_align, commit, allow_large, memid, parena_pages, ppage_meta);
+    slice_start = mi_arenas_page_alloc_from_slices(theap, slice_count, block_alignment, os_align, commit, allow_large, memid, parena_pages, ppage_meta, &vetoed);
   }
 
-  // otherwise fall back to the OS
+  // otherwise fall back to the OS (but not if a profiler refused the commit: the OS would be asked for the same memory)
+  if (slice_start == NULL && vetoed) { errno = ENOMEM; return NULL; }
   if (slice_start == NULL) {
     slice_start = mi_arenas_page_alloc_from_os(heap, slice_count, max_page_meta_count, block_alignment, os_align, commit, allow_large, memid, ppage_meta);
     if (slice_start == NULL) return NULL;
@@ -382,7 +385,7 @@ static bool mi_arenas_page_commit_first_block(mi_theap_t* theap, mi_memid_t memi
   size_t csize = mi_align_up(block_start + block_size, mi_page_min_commit_size());
   if (csize > page_end) { csize = page_end; }
   bool is_zero = false;
-  if mi_unlikely(!_mi_arena_commit(mi_theap_subproc(theap), mi_memid_arena(memid), slice_start, csize, &is_zero, 0)) {
+  if mi_unlikely(!_mi_arena_commit(mi_theap_subproc(theap), mi_theap_heap(theap), mi_memid_arena(memid), slice_start, csize, &is_zero, 0, NULL)) {
     return false;
   }
   *commit_size = csize;
@@ -821,7 +824,7 @@ void _mi_arenas_page_free_prim(mi_page_t* page) {
       const size_t extra = slice_committed % MI_ARENA_SLICE_SIZE;
       if (extra > 0) {
         // pretend it was decommitted already
-        mi_subproc_stat_decrease(arena->subproc, committed, extra);
+        mi_subproc_committed_decrease(arena->subproc, extra);
       }
     }
     else {

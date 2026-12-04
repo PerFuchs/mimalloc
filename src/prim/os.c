@@ -17,6 +17,7 @@ terms of the MIT license. A copy of the license can be found in the file
 #include "mimalloc/util/random.h"
 #include "mimalloc/prim/prim-pac.h"
 #include "mimalloc/arena/arena.h"   // mi_memid_arena
+#include "mimalloc/profile/commit-profile.h"  // report changes of `committed` to the profilers
 
 #if !defined(_WIN32) && MI_HAS_UNISTDH
 #include <unistd.h>   // issetugid, getuid, geteuid, getgid, getegid
@@ -418,11 +419,11 @@ static void mi_os_prim_free(mi_subproc_t* subproc, void* addr, size_t size, size
   if (addr == NULL) return; // || _mi_os_is_huge_reserved(addr)
   mi_os_prim_free_no_stat(addr, size);
   if (adjust) {
-    if (commit_size>0) { mi_os_stat_adjust_decrease(subproc, committed, commit_size); }
+    if (commit_size>0) { mi_os_stat_adjust_decrease(subproc, committed, commit_size); _mi_commit_release(subproc, commit_size); }
     mi_os_stat_adjust_decrease(subproc, reserved, size);
   }
   else {
-    if (commit_size>0) { mi_os_stat_decrease(subproc, committed, commit_size); }
+    if (commit_size>0) { mi_os_stat_decrease(subproc, committed, commit_size); _mi_commit_release(subproc, commit_size); }
     mi_os_stat_decrease(subproc, reserved, size);
   }
 }
@@ -458,7 +459,7 @@ void  _mi_os_free(mi_subproc_t* subproc, void* p, size_t size, mi_memid_t memid)
 
 // Note: the `try_alignment` is just a hint and the returned pointer is not guaranteed to be aligned.
 // Also `hint_addr` is a hint and may be ignored.
-static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
+static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, mi_heap_t* heap, void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
   mi_assert_internal(is_zero != NULL);
   mi_assert_internal(is_large != NULL);
@@ -479,6 +480,12 @@ static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, void* hint_addr, size_t 
     try_alignment = large_page_size;
   }
 
+  // report the commit before it is mapped (and let it be vetoed)
+  if (commit && !_mi_commit_acquire(subproc, heap, size)) {
+    errno = ENOMEM;
+    return NULL;
+  }
+
   *is_zero = false;
   void* p = NULL;
   int err = _mi_prim_alloc(hint_addr, size, try_alignment, commit, allow_large, is_large, is_zero, &p);
@@ -487,6 +494,7 @@ static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, void* hint_addr, size_t 
   }
 
   mi_os_stat_counter_increase(subproc, mmap_calls, 1);
+  if (p == NULL && commit) { _mi_commit_release(subproc, size); }  // undo the report
   if (p != NULL) {
     mi_os_stat_increase(subproc, reserved, size);
     if (commit) {
@@ -501,14 +509,14 @@ static void* mi_os_prim_alloc_at(mi_subproc_t* subproc, void* hint_addr, size_t 
   return p;
 }
 
-static void* mi_os_prim_alloc(mi_subproc_t* subproc, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
-  return mi_os_prim_alloc_at(subproc, NULL /* hint addr */, size, try_alignment, commit, allow_large, is_large, is_zero);
+static void* mi_os_prim_alloc(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero) {
+  return mi_os_prim_alloc_at(subproc, heap, NULL /* hint addr */, size, try_alignment, commit, allow_large, is_large, is_zero);
 }
 
 
 // Primitive aligned allocation from the OS.
 // This function guarantees the allocated memory is aligned.
-static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid) {
+static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid) {
   mi_assert_internal(memid!=NULL);
   mi_assert_internal(alignment >= _mi_os_page_size() && ((alignment & (alignment - 1)) == 0));
   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
@@ -530,7 +538,7 @@ static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t
   size_t os_size = size;
   void* p = NULL;
   if (try_direct_alloc) {
-    p = mi_os_prim_alloc(subproc, size, alignment, commit, allow_large, &os_is_large, &os_is_zero);
+    p = mi_os_prim_alloc(subproc, heap, size, alignment, commit, allow_large, &os_is_large, &os_is_zero);
   }
 
   // aligned already?
@@ -552,7 +560,7 @@ static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t
 
     if (!mi_os_mem_config()->has_partial_free) {  // win32 virtualAlloc cannot free parts of an allocated block
       // over-allocate uncommitted (virtual) memory
-      p = mi_os_prim_alloc(subproc, over_size, 1 /*alignment*/, false /* commit? */, false /* allow_large */, &os_is_large, &os_is_zero);
+      p = mi_os_prim_alloc(subproc, heap, over_size, 1 /*alignment*/, false /* commit? */, false /* allow_large */, &os_is_large, &os_is_zero);
       if (p == NULL) return NULL;
 
       // set p to the aligned part in the full region
@@ -564,7 +572,7 @@ static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t
 
       // explicitly commit only the aligned part
       if (commit) {
-        if (!_mi_os_commit(subproc, p, size, NULL)) {
+        if (!_mi_os_commit_ex(subproc, heap, p, size, NULL, 0, NULL)) {
           mi_os_prim_free(subproc, os_base, over_size, 0, true);
           return NULL;
         }
@@ -573,7 +581,7 @@ static void* mi_os_prim_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t
     else  { // mmap can free inside an allocation
       // overallocate...
       // note: we keep `allow_large` but this only works if we can partially free any large OS pages later on. This seems to be the case though.
-      p = mi_os_prim_alloc(subproc, over_size, 1, commit, allow_large /* or false? */, &os_is_large, &os_is_zero);
+      p = mi_os_prim_alloc(subproc, heap, over_size, 1, commit, allow_large /* or false? */, &os_is_large, &os_is_zero);
       if (p == NULL) return NULL;
 
       // and selectively unmap parts around the over-allocated area.
@@ -608,7 +616,7 @@ void* _mi_os_alloc(mi_subproc_t* subproc, size_t size, mi_memid_t* memid) {
   size = _mi_os_good_alloc_size(size);
   bool os_is_large = false;
   bool os_is_zero  = false;
-  void* p = mi_os_prim_alloc(subproc, size, 0, true, false, &os_is_large, &os_is_zero);
+  void* p = mi_os_prim_alloc(subproc, NULL, size, 0, true, false, &os_is_large, &os_is_zero);
   if (p == NULL) return NULL;
 
   *memid = _mi_memid_create_os(p, size, size, os_is_zero, os_is_large);
@@ -617,7 +625,7 @@ void* _mi_os_alloc(mi_subproc_t* subproc, size_t size, mi_memid_t* memid) {
   return p;
 }
 
-void* _mi_os_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid)
+void* _mi_os_alloc_aligned(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t alignment, bool commit, bool allow_large, mi_memid_t* memid)
 {
   MI_UNUSED(&_mi_os_get_aligned_hint); // suppress unused warnings
   *memid = _mi_memid_none();
@@ -625,7 +633,7 @@ void* _mi_os_alloc_aligned(mi_subproc_t* subproc, size_t size, size_t alignment,
   size = _mi_os_good_alloc_size(size);
   alignment = mi_align_up(alignment, _mi_os_page_size());
 
-  void* p = mi_os_prim_alloc_aligned(subproc, size, alignment, commit, allow_large, memid );
+  void* p = mi_os_prim_alloc_aligned(subproc, heap, size, alignment, commit, allow_large, memid );
   if (p == NULL) return NULL;
 
   mi_assert_internal(mi_memid_os_size(*memid) >= size);
@@ -666,7 +674,7 @@ void*  _mi_os_zalloc(mi_subproc_t* subproc, size_t size, mi_memid_t* memid) {
 void* _mi_os_alloc_with_guards(mi_subproc_t* subproc, size_t size, bool commit, bool allow_large, mi_memid_t* memid) {
   const size_t guard_size = _mi_os_secure_guard_page_size();
   size = mi_align_up(size, _mi_os_page_size());
-  uint8_t* const base = (uint8_t*)_mi_os_alloc_aligned(subproc, size + 2*guard_size, 1, commit, allow_large, memid);
+  uint8_t* const base = (uint8_t*)_mi_os_alloc_aligned(subproc, NULL, size + 2*guard_size, 1, commit, allow_large, memid);
   if (base == NULL) return NULL;
   uint8_t* const p = base + guard_size;
   if (memid->initially_committed) {  // (if not committed, the guard pages are never committed)
@@ -690,21 +698,21 @@ void _mi_os_free_with_guards(mi_subproc_t* subproc, mi_memid_t memid) {
 
 static bool mi_os_decommit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* needs_recommit, bool* is_zero, size_t stat_size);
 
-void* _mi_os_alloc_aligned_at_offset(mi_subproc_t* subproc, size_t size, size_t alignment, size_t offset, bool commit, bool allow_large, mi_memid_t* memid) {
+void* _mi_os_alloc_aligned_at_offset(mi_subproc_t* subproc, mi_heap_t* heap, size_t size, size_t alignment, size_t offset, bool commit, bool allow_large, mi_memid_t* memid) {
   mi_assert(offset <= size);
   mi_assert((alignment % _mi_os_page_size()) == 0);
   *memid = _mi_memid_none();
   if (offset > size) return NULL;
   if (offset == 0) {
     // regular aligned allocation
-    return _mi_os_alloc_aligned(subproc, size, alignment, commit, allow_large, memid);
+    return _mi_os_alloc_aligned(subproc, heap, size, alignment, commit, allow_large, memid);
   }
   else {
     // overallocate to align at an offset
     const size_t extra = mi_align_up(offset, alignment) - offset;
     if (size >= SIZE_MAX - extra) return NULL;  // too large
     const size_t oversize = size + extra;
-    void* const start = _mi_os_alloc_aligned(subproc, oversize, alignment, commit, allow_large, memid);
+    void* const start = _mi_os_alloc_aligned(subproc, heap, oversize, alignment, commit, allow_large, memid);
     if (start == NULL) return NULL;
 
     void* const p = (uint8_t*)start + extra;
@@ -750,9 +758,10 @@ static void* mi_os_page_align_area_conservative(void* addr, size_t size, size_t*
   return mi_os_page_align_areax(true, addr, size, newsize);
 }
 
-bool _mi_os_commit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* is_zero, size_t stat_already_committed) {
+bool _mi_os_commit_ex(mi_subproc_t* subproc, mi_heap_t* heap, void* addr, size_t size, bool* is_zero, size_t stat_already_committed, bool* vetoed) {
   mi_assert_internal(size >= stat_already_committed);
   if (is_zero != NULL) { *is_zero = false; }
+  if (vetoed != NULL) { *vetoed = false; }
   mi_os_stat_counter_increase(subproc, commit_calls, 1);
 
   // page align range
@@ -760,11 +769,19 @@ bool _mi_os_commit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* is_z
   void* start = mi_os_page_align_areax(false /* conservative? */, addr, size, &csize);
   if (csize == 0) return true;
 
+  // report the commit to the profilers before the syscall (and let it be vetoed)
+  const size_t stat_size = size - stat_already_committed;
+  if (!_mi_commit_acquire(subproc, heap, stat_size)) {
+    if (vetoed != NULL) { *vetoed = true; }
+    return false;
+  }
+
   // commit
   bool os_is_zero = false;
   int err = _mi_prim_commit(start, csize, &os_is_zero);
   if (err != 0) {
     _mi_warning_message("cannot commit OS memory (error: %d (0x%x), address: %p, size: 0x%zx bytes)\n", err, err, start, csize);
+    _mi_commit_release(subproc, stat_size);  // undo the report
     return false;
   }
   if (os_is_zero && is_zero != NULL) {
@@ -776,12 +793,12 @@ bool _mi_os_commit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* is_z
   if (os_is_zero) { mi_track_mem_defined(start,csize); }
              else { mi_track_mem_undefined(start,csize); }
   #endif
-  mi_os_stat_increase(subproc, committed, size - stat_already_committed);  // for precise commit vs. decommit
+  mi_os_stat_increase(subproc, committed, stat_size);  // for precise commit vs. decommit
   return true;
 }
 
 bool _mi_os_commit(mi_subproc_t* subproc, void* addr, size_t size, bool* is_zero) {
-  return _mi_os_commit_ex(subproc, addr, size, is_zero, 0);
+  return _mi_os_commit_ex(subproc, NULL, addr, size, is_zero, 0, NULL);
 }
 
 static bool mi_os_decommit_ex(mi_subproc_t* subproc, void* addr, size_t size, bool* needs_recommit, bool* is_zero, size_t stat_size) {
@@ -802,7 +819,7 @@ static bool mi_os_decommit_ex(mi_subproc_t* subproc, void* addr, size_t size, bo
   }
   else {
     *is_zero = (os_is_zero && start == addr && csize == size);  // only if the full range was decommitted
-    if (*needs_recommit) { mi_os_stat_decrease(subproc, committed, stat_size); }
+    if (*needs_recommit) { mi_os_stat_decrease(subproc, committed, stat_size); _mi_commit_release(subproc, stat_size); }
   }
   mi_assert_internal(err == 0);
   return (err == 0);
@@ -1025,6 +1042,7 @@ void* _mi_os_alloc_huge_os_pages(mi_subproc_t* subproc, size_t pages, int numa_n
     // success, record it
     page++;  // increase before timeout check (see issue #711)
     mi_os_stat_increase(subproc, committed, MI_HUGE_OS_PAGE_SIZE);
+    (void)_mi_commit_acquire(subproc, NULL, MI_HUGE_OS_PAGE_SIZE);  // not vetoable (no heap)
     mi_os_stat_increase(subproc, reserved, MI_HUGE_OS_PAGE_SIZE);
 
     // check for timeout
