@@ -635,6 +635,8 @@ typedef struct commit_profiler_s {
   size_t  vetoes;
   size_t  errors;           // zero sized calls, or a veto without a heap
   size_t  heapless_increases;
+  size_t  last_heapless;    // size of the last heap-less increase that no decrease matched yet
+  size_t  early_big_decreases;  // decreases of at least 32 MiB that were not preceded by a heap-less increase of that size
 } commit_profiler_t;
 
 static bool mi_cdecl on_commit(mi_profiler_t* profiler, mi_heap_t* heap, bool commit, size_t size) {
@@ -642,6 +644,8 @@ static bool mi_cdecl on_commit(mi_profiler_t* profiler, mi_heap_t* heap, bool co
   if (size == 0) { cp->errors++; }
   if (!commit) {
     cp->balance -= (int64_t)size;
+    if (size == cp->last_heapless) { cp->last_heapless = 0; }
+    else if (size >= 32 * 1024 * 1024) { cp->early_big_decreases++; }
     cp->decreases++;
     return true;
   }
@@ -649,7 +653,7 @@ static bool mi_cdecl on_commit(mi_profiler_t* profiler, mi_heap_t* heap, bool co
     cp->vetoes++;
     return false;
   }
-  if (heap == NULL) { cp->heapless_increases++; }
+  if (heap == NULL) { cp->heapless_increases++; cp->last_heapless = size; }
   cp->balance += (int64_t)size;
   cp->increases++;
   return true;
@@ -858,6 +862,37 @@ static bool test_commit_free_in_other_heap(void) {
   return result;
 }
 
+// Reserving a new arena on a system with overcommit compensates the reservation that the OS allocation reports as an increase. The decrease
+// must come after that increase, otherwise the profilers would see a counter below the true value in between (a concurrent commit could be accepted against it).
+static bool test_commit_arena_reserve_no_dip(void) {
+  const long arena_reserve = mi_option_get(mi_option_arena_reserve);
+  const long eager_commit = mi_option_get(mi_option_arena_eager_commit);
+  mi_option_set(mi_option_arena_reserve, 64 * 1024);  // 64 MiB (in KiB) for the new arenas
+  mi_option_set(mi_option_arena_eager_commit, 1);     // commit arenas eagerly, which is adjusted on systems with overcommit
+  commit_check_t cc;
+  bool result = commit_check_attach(&cc);
+  mi_heap_t* const heap = mi_heap_new();
+  result = result && (heap != NULL);
+  void* ptrs[512];
+  size_t n = 0;
+  if (result) {
+    // enough to fill the initial arena (which has a default reserve of 1 GiB or more) and reserve more arenas
+    for (; n < sizeof(ptrs)/sizeof(ptrs[0]); n++) {
+      ptrs[n] = mi_heap_malloc(heap, 8 * 1024 * 1024);
+      if (ptrs[n] == NULL) { result = false; break; }
+    }
+    result = result && cc.cp.heapless_increases > 0 && cc.cp.early_big_decreases == 0 && commit_check_balanced(&cc);
+    for (size_t i = 0; i < n; i++) { mi_free(ptrs[i]); }
+    mi_heap_destroy(heap);
+    mi_collect(true);
+    result = result && commit_check_balanced(&cc);
+  }
+  mi_profile_detach(&cc.cp.profiler);
+  mi_option_set(mi_option_arena_reserve, arena_reserve);
+  mi_option_set(mi_option_arena_eager_commit, eager_commit);
+  return result;
+}
+
 static void test_commit_profiler(void) {
   CHECK("commit profiler: balance", test_commit_balance());
   CHECK("commit profiler: veto tiny", test_commit_veto(1, 0, false));
@@ -872,6 +907,7 @@ static void test_commit_profiler(void) {
   CHECK("commit profiler: limit", test_commit_limit());
   CHECK("commit profiler: veto by one of two profilers", test_commit_multiple_profilers());
   CHECK("commit profiler: heap delete", test_commit_free_in_other_heap());
+  CHECK("commit profiler: arena reservation does not dip", test_commit_arena_reserve_no_dip());
 }
 
 int main(void) {
