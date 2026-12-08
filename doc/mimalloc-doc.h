@@ -1645,8 +1645,13 @@ void mi_stats_merge(void);
 /// use the OS directly instead), and other commit profilers that accepted the increase
 /// before are released again with a decrease. The return value is ignored for decreases and for
 /// increases without a heap. The callback may be called from any thread and for any heap
-/// (including the main heap), even while mimalloc locks are held, so it must not allocate
-/// from or free to mimalloc, and must be thread-safe. Attach a commit profiler once, and keep it
+/// (including the main heap), even while mimalloc locks are held, so in general it must not
+/// allocate from or free to mimalloc, and must be thread-safe. The exception is the veto of an
+/// increase attributed to a heap other than the main heap: mimalloc holds no lock that an
+/// allocation from the main heap takes at these call sites, so the callback may allocate
+/// from the main heap then (for example to build an error). Such an allocation can call the
+/// callback recursively on the same thread, but only for the main heap or without a heap, so
+/// without a veto and without allocating. Attach a commit profiler once, and keep it
 /// attached while other threads can still allocate, as otherwise the increases and
 /// decreases do not balance.
 ///

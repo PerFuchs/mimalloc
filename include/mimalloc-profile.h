@@ -65,8 +65,14 @@ typedef bool (mi_cdecl mi_profiler_on_page_fun)(mi_profiler_t* profiler, mi_heap
 // Some operations report a decrease followed by an increase of the same size (for example when an arena is reserved on a system
 // with overcommit): this is a net zero change.
 // The callback may be called concurrently from any thread, for any heap (including the main heap), and while internal mimalloc
-// locks are held. It must not allocate, free, or call into mimalloc as that can deadlock or recurse; mimalloc does not guard
-// against reentrancy. Attach the profiler once and keep it attached: detaching it while other threads run is not supported
+// locks are held. In general it must not allocate, free, or call into mimalloc as that can deadlock or recurse; mimalloc does not
+// guard against reentrancy. The one exception: when the callback vetoes an increase attributed to a `heap` (a heap that is not
+// the main heap of the sub-process), it may allocate from the main heap of the sub-process (for example to build an error that
+// the caller rethrows). No internal lock that such an allocation can take is held at the call sites of vetoable increases. The
+// allocation can report further changes of `committed` to the callback, recursively and on the same thread: these are for the
+// main heap or without a heap, so they cannot be vetoed and must not allocate. All other invocations (decreases, increases
+// without a heap, and increases for the main heap) can run with internal locks held and must not allocate.
+// Attach the profiler once and keep it attached: detaching it while other threads run is not supported
 // as the increases and decreases would no longer balance. See `mi_profile` for the lifetime rules.
 typedef bool (mi_cdecl mi_profiler_on_commit_fun)(mi_profiler_t* profiler, mi_heap_t* heap, bool commit, size_t size);
 
